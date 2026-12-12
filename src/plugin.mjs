@@ -6,7 +6,7 @@ import { compact, tokenCount } from './compact.mjs';
 export { validateConfig };
 export const meta = {
   apiVersion: 1, key: 'liyw0205_history_guard',
-  name: 'History Guard', version: '0.1.1', author: { name: 'liyw0205' },
+  name: 'History Guard', version: '0.1.2', author: { name: 'liyw0205' },
   description: { en: 'Bound old Responses history by model turns and context budget on selected channels',
     zh: '按渠道处理 Responses 旧历史的模型轮数与上下文预算' },
   configSchema: { type: 'object', properties },

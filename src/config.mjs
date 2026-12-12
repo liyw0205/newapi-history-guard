@@ -25,7 +25,7 @@ export const properties = {
   },
   summary_chars: integer('Summary character limit', '每块摘要字符上限', 12000, 256, 64000),
   summary_url: {
-    type: 'string', title: label('Summary Chat Completions URL', '摘要 Chat Completions 完整地址'),
+    type: 'string', title: label('Summary API base URL or endpoint', '摘要 API Base URL 或完整地址'),
     format: 'url', default: '', visibleWhen: { summary_mode: 'model' },
   },
   summary_key: {
@@ -44,6 +44,20 @@ export function configuration(input = {}) {
     [key, input[key] === undefined ? field.default : input[key]]));
 }
 
+export function normalizeSummaryUrl(value) {
+  if (typeof value !== 'string' || !value.trim() || /\s/.test(value)) throw new Error('Invalid summary_url');
+  let url;
+  try { url = new URL(value); } catch { throw new Error('Invalid summary_url'); }
+  if (!['http:', 'https:'].includes(url.protocol) || !url.hostname || url.hash) {
+    throw new Error('Invalid summary_url');
+  }
+  const path = url.pathname.replace(/\/+$/, '');
+  if (/\/chat\/completions$/i.test(path)) url.pathname = path;
+  else if (/\/v1$/i.test(path)) url.pathname = `${path}/chat/completions`;
+  else url.pathname = `${path}/v1/chat/completions`;
+  return url.toString();
+}
+
 export function validateConfig(input) {
   const c = configuration(input);
   for (const [key, field] of Object.entries(properties)) {
@@ -59,9 +73,11 @@ export function validateConfig(input) {
     throw new Error('window_actions + keep_actions must be below max_turns');
   }
   if (c.reserve_tokens >= c.context_limit) throw new Error('reserve_tokens must be below context_limit');
-  if (c.summary_mode === 'model' && (!/^https?:\/\/[^\s]+$/.test(c.summary_url)
-    || !c.summary_model.trim() || !c.summary_key.trim())) {
-    throw new Error('Model summaries require summary_url, summary_model and summary_key');
+  if (c.summary_mode === 'model') {
+    if (!c.summary_model.trim() || !c.summary_key.trim()) {
+      throw new Error('Model summaries require summary_url, summary_model and summary_key');
+    }
+    normalizeSummaryUrl(c.summary_url);
   }
   if (/[\r\n]/.test(c.summary_key)) throw new Error('Invalid summary_key');
 }

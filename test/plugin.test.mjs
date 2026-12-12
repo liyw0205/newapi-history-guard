@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { context, history, apply } from './helpers.mjs';
 import { outbound, ingress, egress, validateConfig, meta } from '../src/plugin.mjs';
-import { configuration } from '../src/config.mjs';
+import { configuration, normalizeSummaryUrl } from '../src/config.mjs';
 import { countTurns, blockText, SUMMARY } from '../src/history.mjs';
 import { tokenCount } from '../src/compact.mjs';
 import { estimateTokens } from '../src/tokens.mjs';
@@ -17,6 +17,16 @@ test('plugin exposes native channel-scoped request hooks and schema defaults', (
   assert.throws(() => validateConfig({ max_turns: 90 }), /below max_turns/);
   assert.throws(() => validateConfig({ reserve_tokens: 300000 }), /below context_limit/);
   assert.throws(() => validateConfig({ summary_mode: 'model' }), /require/);
+});
+
+test('summary URL accepts a host, a /v1 base, or the full endpoint', () => {
+  const endpoint = 'https://summary.example.com/v1/chat/completions';
+  for (const url of ['https://summary.example.com', 'https://summary.example.com/',
+    'https://summary.example.com/v1', 'https://summary.example.com/v1/', endpoint, `${endpoint}/`]) {
+    assert.equal(normalizeSummaryUrl(url), endpoint);
+    validateConfig({ summary_mode: 'model', summary_url: url, summary_model: 'summary-test', summary_key: 'test-key' });
+  }
+  assert.throws(() => normalizeSummaryUrl('ftp://summary.example.com'), /Invalid summary_url/);
 });
 
 test('only bound full-history Responses requests are processed', () => {
@@ -94,12 +104,12 @@ test('egress catches body passthrough or a conflicting channel override', () => 
 });
 
 test('model summary runs only at late ingress with an explicit service; local fallback is bounded', () => {
-  const ctx = context({ summary_mode: 'model', summary_url: 'https://example.com/v1/chat/completions',
+  const ctx = context({ summary_mode: 'model', summary_url: 'https://example.com/v1',
     summary_model: 'summary-test', summary_key: 'test-private-key', summary_calls: 2, tokenizer: 'utf8' }, 'ingress');
   const body = { input: history(20, { text: 'log message '.repeat(3500) }) };
   let calls = 0;
   globalThis.utils = { fetch: req => {
-    calls++; assert.ok(byteLength(req.body) < 1000000);
+    calls++; assert.equal(req.url, 'https://example.com/v1/chat/completions'); assert.ok(byteLength(req.body) < 1000000);
     assert.equal(req.headers.Authorization, 'Bearer test-private-key');
     assert.equal(JSON.parse(req.body).stream, false);
     return { status: 200, body: { choices: [{ message: { content: 'Preserved goal, edits, tests and next step.' } }] } };

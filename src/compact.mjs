@@ -1,6 +1,7 @@
 import { blockText, budgetBlocks, shorten, summaryBlock } from './history.mjs';
 import { estimateTokens } from './tokens.mjs';
 import { byteLength } from './utf8.mjs';
+import { normalizeSummaryUrl } from './config.mjs';
 
 export function tokenCount(body, config) {
   const estimate = estimateTokens(body, config.image_tokens);
@@ -24,7 +25,7 @@ function modelSummary(block, config, fetch) {
   });
   if (byteLength(payload) > 1000000) throw new Error('Summary request is too large');
   const response = fetch({
-    url: config.summary_url, method: 'POST',
+    url: normalizeSummaryUrl(config.summary_url), method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${config.summary_key}` },
     body: payload,
   });
