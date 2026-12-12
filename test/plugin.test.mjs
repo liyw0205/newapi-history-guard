@@ -13,6 +13,7 @@ test('plugin exposes native channel-scoped request hooks and schema defaults', (
   assert.ok(meta.key.length <= 30);
   assert.equal(meta.scope, undefined);
   validateConfig({});
+  assert.equal(configuration({}).tokenizer, 'o200k_base');
   assert.throws(() => validateConfig({ max_turns: 90 }), /below max_turns/);
   assert.throws(() => validateConfig({ reserve_tokens: 300000 }), /below context_limit/);
   assert.throws(() => validateConfig({ summary_mode: 'model' }), /require/);
@@ -46,7 +47,7 @@ test('selected channel is transformed without touching billing fields; second pa
 });
 
 test('large old tool results shrink; recent tail and instructions remain exact', () => {
-  const config = configuration({ context_limit: 180000, reserve_tokens: 10000 });
+  const config = configuration({ context_limit: 180000, reserve_tokens: 10000, tokenizer: 'utf8' });
   const instruction = { role: 'developer', content: 'Do not edit unrelated files' };
   const body = { model: 'm', instructions: 'Follow user intent', input: [instruction, ...history(25, { text: 'old-tool-record '.repeat(1000) })] };
   const result = outbound(context(config), { body });
@@ -67,6 +68,19 @@ test('protected content that cannot fit is rejected, not silently deleted', () =
   assert.ok(!JSON.stringify(result).includes('d'.repeat(100)));
 });
 
+test('default tokenizer avoids rejecting ordinary protected text by UTF-8 byte length', () => {
+  const body = { input: [{ role: 'user', content: 'The application should preserve existing behavior and run focused tests. '.repeat(3000) }] };
+  const config = configuration({ guard_turns: false, context_limit: 60000, reserve_tokens: 10000 });
+  const result = outbound(context(config), { body });
+  assert.equal(result.action, 'continue');
+  assert.equal(tokenCount(body, config).count <= tokenCount(body, config).target, true);
+
+  const conservative = outbound(context({ ...config, tokenizer: 'utf8' }), { body });
+  assert.equal(conservative.code, 'history.context_unresolved');
+  assert.match(conservative.message, /estimator utf8/);
+  assert.match(conservative.message, /budget 50000/);
+});
+
 test('protected turns exceeding the limit are rejected', () => {
   const input = history(105).map(item => item.type === 'function_call_output'
     ? { ...item, output: [{ type: 'input_file', file_id: 'f' }] } : item);
@@ -81,7 +95,7 @@ test('egress catches body passthrough or a conflicting channel override', () => 
 
 test('model summary runs only at late ingress with an explicit service; local fallback is bounded', () => {
   const ctx = context({ summary_mode: 'model', summary_url: 'https://example.com/v1/chat/completions',
-    summary_model: 'summary-test', summary_key: 'test-private-key', summary_calls: 2 }, 'ingress');
+    summary_model: 'summary-test', summary_key: 'test-private-key', summary_calls: 2, tokenizer: 'utf8' }, 'ingress');
   const body = { input: history(20, { text: 'log message '.repeat(3500) }) };
   let calls = 0;
   globalThis.utils = { fetch: req => {
@@ -109,7 +123,7 @@ test('model summary runs only at late ingress with an explicit service; local fa
 
 test('summary response cannot inject an opaque media placeholder into a patch value', () => {
   const ctx = context({ summary_mode: 'model', summary_url: 'https://example.com/v1/chat/completions',
-    summary_model: 's', summary_key: 'test-key' }, 'ingress');
+    summary_model: 's', summary_key: 'test-key', tokenizer: 'utf8' }, 'ingress');
   globalThis.utils = { fetch: () => ({ status: 200, body: { choices: [{ message: { content: 'See [media:999]' } }] } }) };
   try {
     const result = ingress(ctx, { body: { input: history(20, { text: 'log '.repeat(10000) }) } });
@@ -120,7 +134,7 @@ test('summary response cannot inject an opaque media placeholder into a patch va
 
 test('a summary service echoing its API key falls back without exposing it', () => {
   const ctx = context({ summary_mode: 'model', summary_url: 'https://example.com/v1/chat/completions',
-    summary_model: 's', summary_key: 'test-summary-credential' }, 'ingress');
+    summary_model: 's', summary_key: 'test-summary-credential', tokenizer: 'utf8' }, 'ingress');
   globalThis.utils = { fetch: () => ({ status: 200, body: { choices: [{ message: { content: 'Leaked test-summary-credential' } }] } }) };
   try {
     const result = ingress(ctx, { body: { input: history(20, { text: 'log '.repeat(10000) }) } });

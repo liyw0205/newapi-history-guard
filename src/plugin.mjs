@@ -6,7 +6,7 @@ import { compact, tokenCount } from './compact.mjs';
 export { validateConfig };
 export const meta = {
   apiVersion: 1, key: 'liyw0205_history_guard',
-  name: 'History Guard', version: '0.1.0', author: { name: 'liyw0205' },
+  name: 'History Guard', version: '0.1.1', author: { name: 'liyw0205' },
   description: { en: 'Bound old Responses history by model turns and context budget on selected channels',
     zh: '按渠道处理 Responses 旧历史的模型轮数与上下文预算' },
   configSchema: { type: 'object', properties },
@@ -39,8 +39,8 @@ function process(ctx, req, allowFetch) {
       if (result.fallbacks) findings.push(finding('history.summary_fallbacks', result.fallbacks));
       if (input !== body.input && result.summaries === 0) findings.push(finding('history.final_estimated_tokens', result.count));
       if (result.count > result.target) return reject('history.context_unresolved',
-        'History Guard: protected recent history, instructions or attachments exceed the context budget; use /compact or a larger-context channel',
-        [...findings, finding('history.estimated_tokens', result.count)]);
+        `History Guard: estimated ${result.count} input tokens remain after eligible old-history compaction (budget ${result.target}; estimator ${config.tokenizer}); compact protected recent history or attachments, or use a larger-context channel`,
+        [...findings, finding('history.estimated_tokens', result.count), finding('history.token_budget', result.target)]);
     }
     const turns = countTurns(input);
     if (config.guard_turns && turns >= config.max_turns) return reject('history.turns_unresolved',
@@ -75,8 +75,8 @@ export function egress(ctx, req) {
     if (config.guard_tokens) {
       const result = tokenCount(req.body, config);
       if (result.count > result.target) return reject('history.final_context_exceeded',
-        'History Guard: final body exceeds the context budget; disable body passthrough and remove conflicting parameter overrides',
-        [finding('history.estimated_tokens', result.count)]);
+        `History Guard: final body is estimated at ${result.count} input tokens (budget ${result.target}; estimator ${config.tokenizer}); disable body passthrough or remove conflicting parameter overrides`,
+        [finding('history.estimated_tokens', result.count), finding('history.token_budget', result.target)]);
     }
     return pass();
   } catch {

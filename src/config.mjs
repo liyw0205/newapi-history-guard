@@ -15,7 +15,7 @@ export const properties = {
   image_tokens: integer('Allowance per image', '每张图片预留 token', 16384, 1024, 65536),
   tokenizer: {
     type: 'string', title: label('Token estimate', 'token 估算方式'),
-    default: 'utf8', enum: ['utf8', 'o200k_base'],
+    default: 'o200k_base', enum: ['utf8', 'o200k_base'],
     enumTitles: [label('Conservative UTF-8 bound', '保守 UTF-8 字节上界'), label('o200k_base estimate', 'o200k_base 估算')],
   },
   summary_mode: {
