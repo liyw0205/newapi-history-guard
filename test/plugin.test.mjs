@@ -1,0 +1,146 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { context, history, apply } from './helpers.mjs';
+import { outbound, ingress, egress, validateConfig, meta } from '../src/plugin.mjs';
+import { configuration } from '../src/config.mjs';
+import { countTurns, blockText, SUMMARY } from '../src/history.mjs';
+import { tokenCount } from '../src/compact.mjs';
+import { estimateTokens } from '../src/tokens.mjs';
+import { byteLength, TextEncoder, TextDecoder } from '../src/utf8.mjs';
+
+test('plugin exposes native channel-scoped request hooks and schema defaults', () => {
+  assert.equal(meta.key, 'liyw0205_history_guard');
+  assert.ok(meta.key.length <= 30);
+  assert.equal(meta.scope, undefined);
+  validateConfig({});
+  assert.throws(() => validateConfig({ max_turns: 90 }), /below max_turns/);
+  assert.throws(() => validateConfig({ reserve_tokens: 300000 }), /below context_limit/);
+  assert.throws(() => validateConfig({ summary_mode: 'model' }), /require/);
+});
+
+test('only bound full-history Responses requests are processed', () => {
+  const body = { model: 'm', input: history(100) };
+  for (const ctx of [context({ enabled: false }), { ...context(), channel: undefined },
+    { ...context(), format: 'openai' }, { ...context(), path: '/v1/responses/compact' },
+    { ...context(), path: '/v1/realtime' }]) {
+    assert.deepEqual(outbound(ctx, { body }).effects, []);
+  }
+  for (const modified of [{ ...body, previous_response_id: 'r' }, { ...body, conversation: 'c' },
+    { ...body, generate: false }, { ...body, input: 'string input' }]) {
+    assert.deepEqual(outbound(context(), { body: modified }).effects, []);
+  }
+  assert.deepEqual(outbound(context(), { body, form: true }).effects, []);
+  assert.deepEqual(ingress(context({}, 'ingress'), { body }).effects, []);
+});
+
+test('selected channel is transformed without touching billing fields; second pass is inert', () => {
+  const body = { model: 'm', stream: true, service_tier: 'auto', input: history(100) };
+  const snapshot = structuredClone(body), result = outbound(context(), { body });
+  assert.equal(result.action, 'continue');
+  const modified = apply(body, result);
+  assert.ok(countTurns(modified.input) < 100);
+  assert.equal(modified.model, body.model); assert.equal(modified.stream, true);
+  assert.deepEqual(body, snapshot);
+  assert.equal(outbound(context(), { body: modified }).effects.length, 0);
+  assert.equal(egress(context({}, 'egress'), { body: modified }).action, 'continue');
+});
+
+test('large old tool results shrink; recent tail and instructions remain exact', () => {
+  const config = configuration({ context_limit: 180000, reserve_tokens: 10000 });
+  const instruction = { role: 'developer', content: 'Do not edit unrelated files' };
+  const body = { model: 'm', instructions: 'Follow user intent', input: [instruction, ...history(25, { text: 'old-tool-record '.repeat(1000) })] };
+  const result = outbound(context(config), { body });
+  assert.equal(result.action, 'continue');
+  const modified = apply(body, result);
+  assert.deepEqual(modified.input.at(0), instruction);
+  assert.deepEqual(modified.input.slice(-13), body.input.slice(-13));
+  assert.ok(modified.input.some(i => blockText(i).startsWith(`[${SUMMARY}]`)));
+  const estimate = tokenCount(modified, config);
+  assert.ok(estimate.count <= estimate.target);
+  assert.equal(modified.instructions, body.instructions);
+});
+
+test('protected content that cannot fit is rejected, not silently deleted', () => {
+  const body = { model: 'm', input: [{ role: 'developer', content: 'd'.repeat(300000) }, ...history(3)] };
+  const result = outbound(context(), { body });
+  assert.equal(result.action, 'reject'); assert.equal(result.code, 'history.context_unresolved');
+  assert.ok(!JSON.stringify(result).includes('d'.repeat(100)));
+});
+
+test('protected turns exceeding the limit are rejected', () => {
+  const input = history(105).map(item => item.type === 'function_call_output'
+    ? { ...item, output: [{ type: 'input_file', file_id: 'f' }] } : item);
+  assert.equal(outbound(context({ guard_tokens: false }), { body: { input } }).code, 'history.turns_unresolved');
+});
+
+test('egress catches body passthrough or a conflicting channel override', () => {
+  assert.equal(egress(context({}, 'egress'), { body: { input: history(100) } }).code, 'history.final_turns_exceeded');
+  assert.equal(egress(context({}, 'egress'), { body: { input: [{ role: 'user', content: 'x'.repeat(300000) }] } }).code,
+    'history.final_context_exceeded');
+});
+
+test('model summary runs only at late ingress with an explicit service; local fallback is bounded', () => {
+  const ctx = context({ summary_mode: 'model', summary_url: 'https://example.com/v1/chat/completions',
+    summary_model: 'summary-test', summary_key: 'test-private-key', summary_calls: 2 }, 'ingress');
+  const body = { input: history(20, { text: 'log message '.repeat(3500) }) };
+  let calls = 0;
+  globalThis.utils = { fetch: req => {
+    calls++; assert.ok(byteLength(req.body) < 1000000);
+    assert.equal(req.headers.Authorization, 'Bearer test-private-key');
+    assert.equal(JSON.parse(req.body).stream, false);
+    return { status: 200, body: { choices: [{ message: { content: 'Preserved goal, edits, tests and next step.' } }] } };
+  } };
+  try {
+    const result = ingress(ctx, { body });
+    assert.equal(result.action, 'continue'); assert.ok(calls > 0 && calls <= 2);
+    assert.ok(result.findings.some(f => f.rule === 'history.model_summaries'));
+    assert.ok(!JSON.stringify(result).includes('test-private-key'));
+    calls = 0;
+    globalThis.utils.fetch = () => { calls++; throw new Error('private-server-error'); };
+    const fallback = ingress(ctx, { body });
+    assert.equal(fallback.action, 'continue');
+    assert.ok(fallback.findings.some(f => f.rule === 'history.summary_fallbacks'));
+    assert.ok(!JSON.stringify(fallback).includes('private-server-error'));
+    calls = 0;
+    assert.equal(outbound(ctx, { body }).action, 'continue');
+    assert.equal(calls, 0);
+  } finally { delete globalThis.utils; }
+});
+
+test('summary response cannot inject an opaque media placeholder into a patch value', () => {
+  const ctx = context({ summary_mode: 'model', summary_url: 'https://example.com/v1/chat/completions',
+    summary_model: 's', summary_key: 'test-key' }, 'ingress');
+  globalThis.utils = { fetch: () => ({ status: 200, body: { choices: [{ message: { content: 'See [media:999]' } }] } }) };
+  try {
+    const result = ingress(ctx, { body: { input: history(20, { text: 'log '.repeat(10000) }) } });
+    assert.equal(result.action, 'continue');
+    assert.ok(!JSON.stringify(result).includes('[media:999]'));
+  } finally { delete globalThis.utils; }
+});
+
+test('a summary service echoing its API key falls back without exposing it', () => {
+  const ctx = context({ summary_mode: 'model', summary_url: 'https://example.com/v1/chat/completions',
+    summary_model: 's', summary_key: 'test-summary-credential' }, 'ingress');
+  globalThis.utils = { fetch: () => ({ status: 200, body: { choices: [{ message: { content: 'Leaked test-summary-credential' } }] } }) };
+  try {
+    const result = ingress(ctx, { body: { input: history(20, { text: 'log '.repeat(10000) }) } });
+    assert.equal(result.action, 'continue');
+    assert.ok(!JSON.stringify(result).includes('test-summary-credential'));
+    assert.ok(result.findings.some(f => f.rule === 'history.summary_fallbacks'));
+  } finally { delete globalThis.utils; }
+});
+
+test('Unicode UTF-8 accounting and special-token text are ordinary data', () => {
+  const value = 'abc\u4e2d\u6587\ud83d\ude00\ud800';
+  assert.equal(byteLength(value), Buffer.byteLength(value));
+  assert.equal(new TextDecoder().decode(new TextEncoder().encode(value)), 'abc\u4e2d\u6587\ud83d\ude00\ufffd');
+  const estimate = estimateTokens({ input: [{ role: 'user', content: '<|endoftext|> literal text' }] });
+  assert.ok(estimate.count() > 0 && estimate.count() <= estimate.upper);
+});
+
+test('image allowance is independent of data URL length; huge unbroken identifiers terminate', () => {
+  const estimate = estimateTokens({ input: [{ role: 'user', content: [{ type: 'input_image', image_url: 'data:image/png;base64,' + 'A'.repeat(500000) }] }] });
+  assert.equal(estimate.images, 1); assert.ok(estimate.upper < 20000);
+  const unbroken = estimateTokens({ input: [{ role: 'user', content: 'a'.repeat(300000) }] });
+  assert.ok(unbroken.count() >= 300000);
+});

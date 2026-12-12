@@ -1,0 +1,8 @@
+node_modules/
+dist/fixtures.json
+.env
+.env.*
+*.private
+*.pem
+coverage/
+.host-test/

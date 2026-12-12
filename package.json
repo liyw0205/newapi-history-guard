@@ -1,0 +1,23 @@
+{
+  "name": "newapi-history-guard",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node --test test/*.test.mjs",
+    "check": "npm test && npm run build && node --check dist/plugin.js",
+    "fixtures": "node scripts/fixtures.mjs"
+  },
+  "dependencies": {
+    "js-tiktoken": "1.0.21"
+  },
+  "devDependencies": {
+    "esbuild": "0.27.1",
+    "fast-json-patch": "3.1.1"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "license": "MIT"
+}
