@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { history } from './helpers.mjs';
-import { countTurns, freeze, closedSegments, makeBlock, blockText, FREEZE, budgetBlocks } from '../src/history.mjs';
+import { countTurns, freeze, closedSegments, makeBlock, blockText, FREEZE } from '../src/history.mjs';
 import { historyPatch } from '../src/patch.mjs';
 import { apply } from './helpers.mjs';
 
@@ -108,10 +108,4 @@ test('large history uses one replacement; too many media references fail explici
   assert.equal(historyPatch(body, freeze(body.input)).length, 1);
   const mediaBody = { input: Array.from({ length: 511 }, (_, i) => ({ role: 'user', content: `[media:${i}]` })) };
   assert.throws(() => historyPatch(mediaBody, [...mediaBody.input]), /Too many media/);
-});
-
-test('token compaction candidates exclude recent actions', () => {
-  const input = history(20), plan = budgetBlocks(input, 6);
-  assert.ok(plan.candidates.length);
-  assert.deepEqual(plan.items.slice(-13), input.slice(-13));
 });

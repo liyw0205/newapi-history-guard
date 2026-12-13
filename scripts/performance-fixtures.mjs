@@ -1,19 +1,25 @@
 import { mkdir, writeFile } from 'node:fs/promises';
-import { context } from '../test/helpers.mjs';
+import { context, history, apply } from '../test/helpers.mjs';
 import { outbound, egress } from '../src/plugin.mjs';
+import { countTurns } from '../src/history.mjs';
 
 const text = Array.from({ length: 45000 }, (_, i) =>
   `src/module-${i % 200}.mjs:${i}: const value${i % 100} = await readFile(path, 'utf8'); // preserve existing behavior\n`).join('');
 const body = { model: 'synthetic', input: [{ role: 'user', content: text }] };
 const cases = [];
-for (const hook of ['outbound', 'egress']) {
-  const ctx = context({ guard_turns: false, context_limit: 2000000, reserve_tokens: 40000 }, hook);
+function fixture(name, hook, body) {
+  const ctx = context({}, hook);
   const start = performance.now();
   const expected = { outbound, egress }[hook](ctx, { body });
   if (expected.action !== 'continue') throw new Error(`Unexpected ${hook} result: ${expected.code}`);
-  cases.push({ name: `large-code-${hook}`, hook, args: [ctx, { body }], expected });
-  console.log(`${hook}: ${Math.round(performance.now() - start)}ms in Node`);
+  if (countTurns(apply(body, expected).input) >= 100) throw new Error('Unresolved turn limit');
+  cases.push({ name, hook, args: [ctx, { body }], expected });
+  console.log(`${name}: ${Math.round(performance.now() - start)}ms in Node`);
 }
+for (const hook of ['outbound', 'egress']) fixture(`large-code-${hook}`, hook, body);
+const longBody = { model: 'synthetic', input: history(1200, { text: text.slice(0, 3800) }) };
+fixture('large-code-1200-turn-freeze', 'outbound', longBody);
+fixture('large-code-1200-turn-final-check', 'egress', apply(longBody, cases.at(-1).expected));
 await mkdir('dist', { recursive: true });
 await writeFile('dist/performance-fixtures.json', JSON.stringify({ cases }));
 console.log(`Generated ${cases.length} large-code host cases (${text.length} source characters)`);

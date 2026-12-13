@@ -42,4 +42,3 @@ jobs:
           path: |
             dist/plugin.js
             dist/SHA256SUMS
-            dist/THIRD_PARTY_LICENSES.txt

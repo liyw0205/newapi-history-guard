@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
+import { countTurns } from '../src/history.mjs';
 
 const base = process.env.HISTORY_GUARD_TEST_URL || 'http://127.0.0.1:18973';
 if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(base)) throw new Error('Use a disposable localhost container only');
@@ -33,6 +34,11 @@ function history(turns, image) {
 }
 
 const source = await readFile(process.argv[2] || 'dist/plugin.js', 'utf8');
+const legacyConfig = {
+  summary_mode: 'model', summary_url: 'http://host.docker.internal:18974/v1', tokenizer: 'utf8',
+  summary_key: 'synthetic-summary-key', summary_model: 'synthetic-summary', summary_calls: 1,
+  guard_tokens: true, context_limit: 300000, reserve_tokens: 40000,
+};
 const setup = await api('/api/setup');
 assert.equal(setup.status, false, 'Refusing an already initialized server');
 assert.equal(setup.root_init, false, 'Refusing a server with existing users');
@@ -40,10 +46,19 @@ const password = randomBytes(24).toString('hex') + 'Aa1!';
 await api('/api/setup', 'POST', { username: 'guardtest', password, confirmPassword: password });
 const login = await api('/api/user/login', 'POST', { username: 'guardtest', password });
 accessToken = login.access_token;
-await api('/api/plugin/task', 'POST', { source, enabled: true });
+// Seed a previous-version instance before updating: the host rejects removed
+// fields on new saves, but existing stored config must still run after upgrade.
+const legacySource = `export const meta = ${JSON.stringify({ apiVersion: 1, key: 'liyw0205_history_guard',
+  name: 'History Guard legacy test stub', version: '0.1.5', author: { name: 'test' },
+  configSchema: { type: 'object', properties: Object.fromEntries(Object.entries(legacyConfig)
+    .map(([key, value]) => [key, { type: typeof value === 'number' ? 'integer' : typeof value, title: key }])) },
+})}; export function outbound() { return { action: 'continue', effects: [] }; }`;
+await api('/api/plugin/task', 'POST', { source: legacySource, enabled: true });
 const instance = { id: 'history-guard-test', name: 'History guard test', plugin: 'liyw0205_history_guard',
-  enabled: true, global: false, groups: [], models: [], config: {} };
+  enabled: true, global: false, groups: [], models: [], config: legacyConfig };
 await api('/api/request_plugin/instances', 'PUT', { instances: [instance] });
+await api('/api/plugin/task', 'POST', { source, enabled: true });
+await api('/api/plugin/task/liyw0205_history_guard/activate', 'POST', { version: '0.2.0' });
 
 async function channel(name, model, bound) {
   await api('/api/channel/', 'POST', { mode: 'single', channel: {
@@ -74,21 +89,15 @@ for (const [channelId, shouldChange] of [[bound.id, true], [unbound.id, false]])
 }
 console.log('PASS: upload, instance config, channel binding, host dry_run and native media');
 
-let received, summaryRequests = 0, failSummary = false;
+let received, summaryRequests = 0;
 const upstream = createServer(async (req, res) => {
   let text = '';
   for await (const chunk of req) text += chunk;
   const payload = JSON.parse(text);
   if (req.url.endsWith('/chat/completions')) {
     summaryRequests++;
-    assert.equal(req.headers.authorization, 'Bearer synthetic-summary-key');
-    if (failSummary) {
-      res.writeHead(503, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: { message: 'Synthetic summary failure' } }));
-      return;
-    }
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ choices: [{ message: { content: 'Synthetic goal, decisions, edited files and remaining work.' } }] }));
+    res.writeHead(500, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: { message: 'Removed summary endpoint must never be called' } }));
     return;
   }
   received = payload;
@@ -101,39 +110,19 @@ const upstream = createServer(async (req, res) => {
 });
 await new Promise(resolve => upstream.listen(18974, process.env.HISTORY_GUARD_UPSTREAM_BIND || '172.17.0.1', resolve));
 try {
-  const summaryConfig = {
-    summary_mode: 'model', summary_url: 'http://host.docker.internal:18974/v1', tokenizer: 'utf8',
-    summary_key: 'synthetic-summary-key', summary_model: 'synthetic-summary', summary_calls: 1,
-  };
-  await api('/api/request_plugin/instances', 'PUT', { instances: [{ ...instance, config: summaryConfig }] });
-  const summaryRequest = {
+  const largeRequest = {
     format: 'openai_responses', path: '/v1/responses', model: 'gpt-4o', channel_id: bound.id,
     body: { model: 'gpt-4o', input: history(25).map(item => item.type === 'function_call_output'
       ? { ...item, output: 'Synthetic tool line. '.repeat(1800) } : item), stream: false },
   };
-  const summarized = await api('/api/request_plugin/dry_run', 'POST', summaryRequest);
-  assert.ok(!summarized.error, JSON.stringify(summarized.error));
-  assert.ok(summaryRequests > 0, `Host must call the explicitly configured summary endpoint: ${JSON.stringify(summarized).slice(0, 1800)}`);
-  assert.ok(JSON.stringify(summarized).includes('history.model_summaries'));
-  assert.ok(!JSON.stringify(summarized).includes('synthetic-summary-key'));
-  console.log('PASS: late-ingress model summary uses host fetch and configured credentials');
-  const previousCalls = summaryRequests;
-  const cached = await api('/api/request_plugin/dry_run', 'POST', summaryRequest);
-  assert.ok(!cached.error, JSON.stringify(cached.error));
-  assert.equal(summaryRequests, previousCalls, 'Repeated history should reuse its cached summary');
-  console.log('PASS: native runtime reuses summaries across consecutive requests');
-  failSummary = true;
-  await api('/api/request_plugin/instances', 'PUT', { instances: [{ ...instance,
-    config: { ...summaryConfig, summary_model: 'synthetic-failing-summary', summary_calls: 4 } }] });
-  const failed = await api('/api/request_plugin/dry_run', 'POST', summaryRequest);
-  assert.ok(!failed.error, JSON.stringify(failed.error));
-  assert.equal(summaryRequests, previousCalls + 1);
-  const cooldown = await api('/api/request_plugin/dry_run', 'POST', summaryRequest);
-  assert.ok(!cooldown.error, JSON.stringify(cooldown.error));
-  assert.equal(summaryRequests, previousCalls + 1, 'Failed service should enter cooldown');
-  assert.ok(JSON.stringify(cooldown).includes('history.summary_fallbacks'));
-  console.log('PASS: native fetch failure falls back and avoids repeated calls during cooldown');
-  await api('/api/request_plugin/instances', 'PUT', { instances: [instance] });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const result = await api('/api/request_plugin/dry_run', 'POST', largeRequest);
+    assert.ok(!result.error, JSON.stringify(result.error));
+    assert.ok(!JSON.stringify(result).includes('HISTORY_SUMMARY_V1'));
+    assert.ok(!JSON.stringify(result).includes('context_unresolved'));
+    assert.equal(summaryRequests, 0, 'Legacy settings must not enable removed summary calls');
+  }
+  console.log('PASS: legacy token limits and summary settings are inert in the native runtime');
   await api('/api/token/', 'POST', { name: 'synthetic-test', unlimited_quota: true, expired_time: -1, group: 'default' });
   const tokens = await api('/api/token/');
   const token = (tokens.items || tokens)[0];
@@ -150,8 +139,28 @@ try {
     assert.ok(JSON.stringify(received.input).includes(png));
     assert.equal(received.model, model);
     assert.equal(received.stream, false);
+    if (shouldChange) {
+      assert.ok(countTurns(received.input) < 100);
+      assert.deepEqual(received.input.slice(-13), input.slice(-13));
+    }
   }
   console.log('PASS: real relay forwards only selected-channel changes and preserves native media bytes');
+  let firstBlock;
+  for (const turns of [90, 100, 174, 1000, 1200]) {
+    const full = history(turns);
+    const response = await fetch(base + '/v1/responses', { method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${secret.key}` },
+      body: JSON.stringify({ model: 'gpt-4o', input: full, stream: false }) });
+    assert.equal(response.status, 200, JSON.stringify(await response.json()).slice(0, 500));
+    assert.ok(countTurns(received.input) < 100);
+    assert.deepEqual(received.input.slice(-13), full.slice(-13));
+    firstBlock ||= received.input[0];
+    assert.deepEqual(received.input[0], firstBlock);
+  }
+  assert.equal(summaryRequests, 0);
+  console.log('PASS: growing histories from 90 to 1200 turns relay with a stable prefix and recent native tail');
+  await api('/api/request_plugin/instances', 'PUT', { instances: [{ ...instance, config: {} }] });
+  console.log('PASS: instance can be resaved with only current turn settings after upgrade');
 } finally {
   await new Promise(resolve => upstream.close(resolve));
 }
