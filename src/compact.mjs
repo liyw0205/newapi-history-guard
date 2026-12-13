@@ -38,29 +38,46 @@ function modelSummary(block, config, fetch) {
 
 export function compact(body, config, fetch) {
   const before = tokenCount(body, config);
-  if (before.count <= before.target) return { input: body.input, ...before, summaries: 0, fallbacks: 0 };
-  const plan = budgetBlocks(body.input, config.keep_actions);
-  if (!plan.candidates.length) return { input: body.input, ...before, summaries: 0, fallbacks: 0 };
-  let items = plan.items.slice(), summaries = 0, fallbacks = 0, calls = 0;
-  const sources = new Map(plan.candidates.map(index => [index, items[index]]));
-  for (const index of plan.candidates) {
-    const block = sources.get(index);
-    if (config.summary_mode === 'model' && fetch && calls < config.summary_calls) {
-      calls++;
-      try { items[index] = modelSummary(block, config, fetch); summaries++; continue; }
-      catch { fallbacks++; }
-    }
-    items[index] = summaryBlock(block, shorten(blockText(block), config.summary_chars), 'extractive');
+  if (before.count <= before.target) {
+    return { input: body.input, ...before, summaries: 0, fallbacks: 0, keepActions: config.keep_actions };
   }
-  let measured = tokenCount({ ...body, input: items }, config);
-  // Bounded passes, always from the original block, never summaries of summaries.
-  for (let limit = Math.floor(config.summary_chars / 2); measured.count > measured.target; limit = Math.floor(limit / 2)) {
-    const chars = Math.max(128, limit);
+
+  const keepLevels = [];
+  for (let keep = config.keep_actions; keep > 1;) {
+    keep = Math.max(1, Math.floor(keep / 2));
+    keepLevels.push(keep);
+  }
+  let modelCalls = 0, last;
+  for (let attempt = 0; attempt <= keepLevels.length; attempt++) {
+    const keepActions = attempt === 0 ? config.keep_actions : keepLevels[attempt - 1];
+    const plan = budgetBlocks(body.input, keepActions);
+    let items = plan.items.slice(), summaries = 0, fallbacks = 0;
+    const sources = new Map(plan.candidates.map(index => [index, items[index]]));
     for (const index of plan.candidates) {
-      items[index] = summaryBlock(sources.get(index), shorten(blockText(sources.get(index)), chars), 'extractive');
+      const block = sources.get(index);
+      if (attempt === 0 && config.summary_mode === 'model' && fetch && modelCalls < config.summary_calls) {
+        modelCalls++;
+        try { items[index] = modelSummary(block, config, fetch); summaries++; continue; }
+        catch { fallbacks++; }
+      }
+      items[index] = summaryBlock(block, shorten(blockText(block), config.summary_chars), 'extractive');
     }
-    measured = tokenCount({ ...body, input: items }, config);
-    if (chars === 128) break;
+    let measured = tokenCount({ ...body, input: items }, config);
+    const measure = () => { measured = tokenCount({ ...body, input: items }, config); };
+    if (measured.count > measured.target) {
+      // Rebuild from original blocks so each pass remains bounded and deterministic.
+      for (let limit = Math.floor(config.summary_chars / 2); ; limit = Math.floor(limit / 2)) {
+        const chars = Math.max(128, limit);
+        for (const index of plan.candidates) {
+          const source = sources.get(index);
+          items[index] = summaryBlock(source, shorten(blockText(source), chars), 'extractive');
+        }
+        measure();
+        if (measured.count <= measured.target || chars === 128) break;
+      }
+    }
+    last = { input: items, ...measured, summaries, fallbacks, keepActions };
+    if (measured.count <= measured.target) return last;
   }
-  return { input: items, ...measured, summaries, fallbacks };
+  return last || { input: body.input, ...before, summaries: 0, fallbacks: 0, keepActions: config.keep_actions };
 }

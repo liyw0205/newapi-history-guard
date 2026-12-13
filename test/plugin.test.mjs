@@ -101,6 +101,20 @@ test('large old tool results shrink; recent tail and instructions remain exact',
   assert.equal(modified.instructions, body.instructions);
 });
 
+test('token pressure can summarize more recent closed history while preserving the active tail', () => {
+  const input = history(12, { text: 'Recent tool output. '.repeat(1000) });
+  const body = { input };
+  const result = outbound(context({ guard_turns: false, context_limit: 35000, reserve_tokens: 5000,
+    image_tokens: 1024, tokenizer: 'utf8', keep_actions: 6, summary_chars: 256 }), { body });
+  assert.equal(result.action, 'continue');
+  assert.ok(result.findings.some(f => f.rule === 'history.recent_actions_compacted'));
+  const modified = apply(body, result);
+  assert.deepEqual(modified.input.slice(-3), input.slice(-3));
+  assert.ok(modified.input.some(item => blockText(item).startsWith(`[${SUMMARY}]`)));
+  assert.ok(tokenCount(modified, { context_limit: 35000, reserve_tokens: 5000, image_tokens: 1024,
+    tokenizer: 'utf8' }).count <= 30000);
+});
+
 test('protected content that cannot fit is rejected, not silently deleted', () => {
   const body = { model: 'm', input: [{ role: 'developer', content: 'd'.repeat(300000) }, ...history(3)] };
   const result = outbound(context(), { body });

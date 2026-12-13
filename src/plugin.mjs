@@ -6,7 +6,7 @@ import { compact, tokenCount } from './compact.mjs';
 export { validateConfig };
 export const meta = {
   apiVersion: 1, key: 'liyw0205_history_guard',
-  name: 'History Guard', version: '0.1.3', author: { name: 'liyw0205' },
+  name: 'History Guard', version: '0.1.4', author: { name: 'liyw0205' },
   description: { en: 'Bound old Responses history by model turns and context budget on selected channels',
     zh: '按渠道处理 Responses 旧历史的模型轮数与上下文预算' },
   configSchema: { type: 'object', properties },
@@ -40,6 +40,9 @@ function process(ctx, req, allowFetch) {
       input = result.input;
       if (result.summaries) findings.push(finding('history.model_summaries', result.summaries));
       if (result.fallbacks) findings.push(finding('history.summary_fallbacks', result.fallbacks));
+      if (result.keepActions < config.keep_actions) {
+        findings.push(finding('history.recent_actions_compacted', config.keep_actions - result.keepActions));
+      }
       if (input !== body.input && result.summaries === 0) findings.push(finding('history.final_estimated_tokens', result.count));
       if (result.count > result.target) return reject('history.context_unresolved',
         `History Guard: estimated ${result.count} input tokens remain after eligible old-history compaction (budget ${result.target}; estimator ${config.tokenizer}); compact protected recent history or attachments, or use a larger-context channel`,

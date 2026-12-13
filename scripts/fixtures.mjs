@@ -19,6 +19,9 @@ fixture('native-tool-image', 'outbound', context(), { input: history(100, { imag
 fixture('literal-media-collision', 'outbound', context(), { input: [{ role: 'user', content: '[media:0]' },
   ...history(100, { image: true })] });
 fixture('context-local-compaction', 'outbound', context(), { input: history(25, { text: 'Tool output line. '.repeat(2000) }) });
+fixture('recent-tail-adaptive-compaction', 'outbound', context({ guard_turns: false, context_limit: 35000,
+  reserve_tokens: 5000, image_tokens: 1024, tokenizer: 'utf8', keep_actions: 6, summary_chars: 256 }),
+{ input: history(12, { text: 'Recent tool output. '.repeat(1000) }) });
 fixture('protected-context-rejected', 'outbound', context(), { input: [{ role: 'developer', content: 'x'.repeat(300000) }] });
 fixture('unbound-skipped', 'outbound', { ...context(), channel: undefined }, { input: history(100) });
 fixture('previous-response-skipped', 'outbound', context(), { previous_response_id: 'r', input: history(100) });
