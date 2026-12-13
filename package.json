@@ -1,13 +1,14 @@
 {
   "name": "newapi-history-guard",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "private": true,
   "type": "module",
   "scripts": {
     "build": "node scripts/build.mjs",
     "test": "node --test test/*.test.mjs",
     "check": "npm test && npm run build && node --check dist/plugin.js",
-    "fixtures": "node scripts/fixtures.mjs"
+    "fixtures": "node scripts/fixtures.mjs",
+    "fixtures:performance": "node scripts/performance-fixtures.mjs"
   },
   "dependencies": {
     "js-tiktoken": "1.0.21"

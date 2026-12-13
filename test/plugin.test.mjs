@@ -165,12 +165,92 @@ test('model summary runs only at late ingress with an explicit service; local fa
     assert.ok(!JSON.stringify(result).includes('test-private-key'));
     calls = 0;
     globalThis.utils.fetch = () => { calls++; throw new Error('private-server-error'); };
-    const fallback = ingress(ctx, { body });
+    const fallback = ingress({ ...ctx, config: { ...ctx.config, summary_model: 'summary-failure-test' } }, { body });
     assert.equal(fallback.action, 'continue');
     assert.ok(fallback.findings.some(f => f.rule === 'history.summary_fallbacks'));
     assert.ok(!JSON.stringify(fallback).includes('private-server-error'));
     calls = 0;
     assert.equal(outbound(ctx, { body }).action, 'continue');
+    assert.equal(calls, 0);
+  } finally { delete globalThis.utils; }
+});
+
+test('repeated old blocks reuse summaries, including appended history and changed credentials', () => {
+  const ctx = context({ summary_mode: 'model', summary_url: 'https://cache-test.example.com',
+    summary_model: 'synthetic-cache', summary_key: 'cache-private-key', tokenizer: 'utf8',
+    context_limit: 35000, reserve_tokens: 5000, summary_chars: 256 }, 'ingress');
+  const input = history(14, { text: 'Completed build output. '.repeat(400) });
+  let calls = 0;
+  globalThis.utils = { fetch: () => {
+    calls++;
+    return { status: 200, body: { choices: [{ message: { content: 'Goal, completed changes, test outcome and next action.' } }] } };
+  } };
+  try {
+    const first = ingress(ctx, { body: { input } });
+    assert.equal(first.action, 'continue');
+    assert.equal(calls, 1);
+    const appended = [...input, { role: 'user', content: 'Continue with the pending test' }];
+    const second = ingress(ctx, { body: { input: appended } });
+    assert.equal(second.action, 'continue');
+    assert.deepEqual(first.effects, second.effects.map(effect => ({ ...effect, ops: effect.ops.map(op =>
+      op.path === '/input' ? { ...op, value: op.value.slice(0, -1) } : op) })));
+    assert.equal(calls, 1, 'An identical old prefix must not call the summary endpoint again');
+    const changed = ingress({ ...ctx, config: { ...ctx.config, summary_key: 'another-cache-key' } }, { body: { input } });
+    assert.equal(changed.action, 'continue');
+    assert.equal(calls, 2, 'Distinct summary credentials must not share cached summaries');
+  } finally { delete globalThis.utils; }
+});
+
+test('summary failure stops further calls and cools down across requests before retrying', () => {
+  const ctx = context({ summary_mode: 'model', summary_url: 'https://failure-test.example.com',
+    summary_model: 'synthetic-failure', summary_key: 'failure-private-key', tokenizer: 'utf8',
+    summary_calls: 4 }, 'ingress');
+  const body = { input: history(90, { text: 'Completed output. '.repeat(400) }) };
+  const originalNow = Date.now;
+  let now = originalNow(), calls = 0;
+  Date.now = () => now;
+  globalThis.utils = { fetch: () => { calls++; throw new Error('private upstream timeout'); } };
+  try {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = ingress(ctx, { body });
+      assert.equal(result.action, 'continue');
+      assert.ok(result.findings.some(f => f.rule === 'history.summary_fallbacks'));
+      assert.ok(!JSON.stringify(result).includes('private upstream timeout'));
+      assert.equal(calls, 1);
+    }
+    now += 60001;
+    assert.equal(ingress(ctx, { body }).action, 'continue');
+    assert.equal(calls, 2);
+  } finally { Date.now = originalNow; delete globalThis.utils; }
+});
+
+test('one slow summary leaves remaining blocks on the local fallback', () => {
+  const ctx = context({ summary_mode: 'model', summary_url: 'https://slow-test.example.com',
+    summary_model: 'synthetic-slow', summary_key: 'slow-private-key', tokenizer: 'utf8',
+    summary_calls: 4 }, 'ingress');
+  const originalNow = Date.now;
+  let now = originalNow(), calls = 0;
+  Date.now = () => now;
+  globalThis.utils = { fetch: () => {
+    calls++; now += 2000;
+    return { status: 200, body: { choices: [{ message: { content: 'Synthetic task summary' } }] } };
+  } };
+  try {
+    const result = ingress(ctx, { body: { input: history(90, { text: 'Completed output. '.repeat(400) }) } });
+    assert.equal(result.action, 'continue');
+    assert.equal(calls, 1);
+  } finally { Date.now = originalNow; delete globalThis.utils; }
+});
+
+test('an unresolvable protected tail does not spend time on remote summaries', () => {
+  const ctx = context({ summary_mode: 'model', summary_url: 'https://protected-test.example.com',
+    summary_model: 'synthetic-protected', summary_key: 'protected-private-key', tokenizer: 'utf8' }, 'ingress');
+  let calls = 0;
+  globalThis.utils = { fetch: () => { calls++; throw new Error('must not call'); } };
+  try {
+    const result = ingress(ctx, { body: { input: [...history(20, { text: 'Old output. '.repeat(3500) }),
+      { role: 'user', content: 'Protected current request. '.repeat(20000) }] } });
+    assert.equal(result.code, 'history.context_unresolved');
     assert.equal(calls, 0);
   } finally { delete globalThis.utils; }
 });

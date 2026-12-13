@@ -17,6 +17,7 @@ jobs:
       - run: npm run check
       - run: git diff --exit-code -- dist/plugin.js dist/SHA256SUMS
       - run: npm run fixtures
+      - run: npm run fixtures:performance
       - name: Native New API lint
         run: >-
           docker run --rm --network none -v "$PWD/dist:/fixture:ro"
@@ -29,6 +30,12 @@ jobs:
           --entrypoint /new-api
           calciumion/new-api@sha256:3015ce453f9a0cc1b4f332e145b5006a813f0b9a03e7c7573fde9a6ae528f015
           plugin test /fixture/plugin.js --fixture /fixture/fixtures.json
+      - name: Native New API large-history performance
+        run: >-
+          docker run --rm --network none -v "$PWD/dist:/fixture:ro"
+          --entrypoint /new-api
+          calciumion/new-api@sha256:3015ce453f9a0cc1b4f332e145b5006a813f0b9a03e7c7573fde9a6ae528f015
+          plugin test /fixture/plugin.js --fixture /fixture/performance-fixtures.json
       - uses: actions/upload-artifact@v4
         with:
           name: history-guard

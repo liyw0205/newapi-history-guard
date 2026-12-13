@@ -74,7 +74,7 @@ for (const [channelId, shouldChange] of [[bound.id, true], [unbound.id, false]])
 }
 console.log('PASS: upload, instance config, channel binding, host dry_run and native media');
 
-let received, summaryRequests = 0;
+let received, summaryRequests = 0, failSummary = false;
 const upstream = createServer(async (req, res) => {
   let text = '';
   for await (const chunk of req) text += chunk;
@@ -82,6 +82,11 @@ const upstream = createServer(async (req, res) => {
   if (req.url.endsWith('/chat/completions')) {
     summaryRequests++;
     assert.equal(req.headers.authorization, 'Bearer synthetic-summary-key');
+    if (failSummary) {
+      res.writeHead(503, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'Synthetic summary failure' } }));
+      return;
+    }
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ choices: [{ message: { content: 'Synthetic goal, decisions, edited files and remaining work.' } }] }));
     return;
@@ -96,19 +101,38 @@ const upstream = createServer(async (req, res) => {
 });
 await new Promise(resolve => upstream.listen(18974, process.env.HISTORY_GUARD_UPSTREAM_BIND || '172.17.0.1', resolve));
 try {
-  await api('/api/request_plugin/instances', 'PUT', { instances: [{ ...instance, config: {
-    summary_mode: 'model', summary_url: 'http://host.docker.internal:18974/v1/chat/completions',
+  const summaryConfig = {
+    summary_mode: 'model', summary_url: 'http://host.docker.internal:18974/v1', tokenizer: 'utf8',
     summary_key: 'synthetic-summary-key', summary_model: 'synthetic-summary', summary_calls: 1,
-  } }] });
-  const summarized = await api('/api/request_plugin/dry_run', 'POST', {
+  };
+  await api('/api/request_plugin/instances', 'PUT', { instances: [{ ...instance, config: summaryConfig }] });
+  const summaryRequest = {
     format: 'openai_responses', path: '/v1/responses', model: 'gpt-4o', channel_id: bound.id,
     body: { model: 'gpt-4o', input: history(25).map(item => item.type === 'function_call_output'
       ? { ...item, output: 'Synthetic tool line. '.repeat(1800) } : item), stream: false },
-  });
+  };
+  const summarized = await api('/api/request_plugin/dry_run', 'POST', summaryRequest);
+  assert.ok(!summarized.error, JSON.stringify(summarized.error));
   assert.ok(summaryRequests > 0, `Host must call the explicitly configured summary endpoint: ${JSON.stringify(summarized).slice(0, 1800)}`);
   assert.ok(JSON.stringify(summarized).includes('history.model_summaries'));
   assert.ok(!JSON.stringify(summarized).includes('synthetic-summary-key'));
   console.log('PASS: late-ingress model summary uses host fetch and configured credentials');
+  const previousCalls = summaryRequests;
+  const cached = await api('/api/request_plugin/dry_run', 'POST', summaryRequest);
+  assert.ok(!cached.error, JSON.stringify(cached.error));
+  assert.equal(summaryRequests, previousCalls, 'Repeated history should reuse its cached summary');
+  console.log('PASS: native runtime reuses summaries across consecutive requests');
+  failSummary = true;
+  await api('/api/request_plugin/instances', 'PUT', { instances: [{ ...instance,
+    config: { ...summaryConfig, summary_model: 'synthetic-failing-summary', summary_calls: 4 } }] });
+  const failed = await api('/api/request_plugin/dry_run', 'POST', summaryRequest);
+  assert.ok(!failed.error, JSON.stringify(failed.error));
+  assert.equal(summaryRequests, previousCalls + 1);
+  const cooldown = await api('/api/request_plugin/dry_run', 'POST', summaryRequest);
+  assert.ok(!cooldown.error, JSON.stringify(cooldown.error));
+  assert.equal(summaryRequests, previousCalls + 1, 'Failed service should enter cooldown');
+  assert.ok(JSON.stringify(cooldown).includes('history.summary_fallbacks'));
+  console.log('PASS: native fetch failure falls back and avoids repeated calls during cooldown');
   await api('/api/request_plugin/instances', 'PUT', { instances: [instance] });
   await api('/api/token/', 'POST', { name: 'synthetic-test', unlimited_quota: true, expired_time: -1, group: 'default' });
   const tokens = await api('/api/token/');

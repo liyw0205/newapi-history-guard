@@ -1,5 +1,6 @@
 node_modules/
 dist/fixtures.json
+dist/performance-fixtures.json
 .env
 .env.*
 *.private
