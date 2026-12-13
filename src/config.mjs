@@ -46,16 +46,21 @@ export function configuration(input = {}) {
 
 export function normalizeSummaryUrl(value) {
   if (typeof value !== 'string' || !value.trim() || /\s/.test(value)) throw new Error('Invalid summary_url');
-  let url;
-  try { url = new URL(value); } catch { throw new Error('Invalid summary_url'); }
-  if (!['http:', 'https:'].includes(url.protocol) || !url.hostname || url.hash) {
+  const match = /^(https?):\/\/([^/?#]+)([^?#]*)(\?[^#]*)?$/i.exec(value);
+  if (!match || match[2].includes('@') || match[3].includes('\\')) throw new Error('Invalid summary_url');
+
+  const authority = match[2];
+  const hostPort = /^(?:\[([0-9a-f:.]+)\]|([a-z0-9](?:[a-z0-9.-]*[a-z0-9])?))(?::([0-9]{1,5}))?$/i.exec(authority);
+  if (!hostPort || hostPort[2]?.includes('..') || (hostPort[3] && Number(hostPort[3]) > 65535)) {
     throw new Error('Invalid summary_url');
   }
-  const path = url.pathname.replace(/\/+$/, '');
-  if (/\/chat\/completions$/i.test(path)) url.pathname = path;
-  else if (/\/v1$/i.test(path)) url.pathname = `${path}/chat/completions`;
-  else url.pathname = `${path}/v1/chat/completions`;
-  return url.toString();
+
+  let path = match[3].replace(/\/+$/, '');
+  if (/\/chat\/completions$/i.test(path)) {
+    // Already an endpoint.
+  } else if (/\/v1$/i.test(path)) path += '/chat/completions';
+  else path += '/v1/chat/completions';
+  return `${match[1]}://${authority}${path}${match[4] || ''}`;
 }
 
 export function validateConfig(input) {

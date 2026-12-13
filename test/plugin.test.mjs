@@ -26,7 +26,37 @@ test('summary URL accepts a host, a /v1 base, or the full endpoint', () => {
     assert.equal(normalizeSummaryUrl(url), endpoint);
     validateConfig({ summary_mode: 'model', summary_url: url, summary_model: 'summary-test', summary_key: 'test-key' });
   }
+  assert.equal(normalizeSummaryUrl('https://summary.example.com/base/?tenant=one'),
+    'https://summary.example.com/base/v1/chat/completions?tenant=one');
+  assert.throws(() => normalizeSummaryUrl('https://user@summary.example.com/v1'), /Invalid summary_url/);
+  assert.throws(() => normalizeSummaryUrl('https://summary.example.com/v1#fragment'), /Invalid summary_url/);
   assert.throws(() => normalizeSummaryUrl('ftp://summary.example.com'), /Invalid summary_url/);
+});
+
+test('summary URL normalization does not depend on the host URL global', () => {
+  const original = globalThis.URL;
+  try {
+    globalThis.URL = undefined;
+    assert.equal(normalizeSummaryUrl('http://192.0.2.10/v1'), 'http://192.0.2.10/v1/chat/completions');
+    const ctx = context({ summary_mode: 'model', summary_url: 'https://example.com',
+      summary_model: 'summary-test', summary_key: 'test-key' }, 'ingress');
+    globalThis.utils = { fetch: () => ({ status: 200,
+      body: { choices: [{ message: { content: 'Summary preserves the task and next step.' } }] } }) };
+    assert.notEqual(ingress(ctx, { body: { input: history(20, { text: 'old output '.repeat(3500) }) } }).code,
+      'history.processing_failed');
+  } finally {
+    globalThis.URL = original;
+    delete globalThis.utils;
+  }
+});
+
+test('processing failures identify only a safe stage and error class', () => {
+  const ctx = context({ summary_mode: 'model', summary_url: 'ftp://example.com',
+    summary_model: 'summary-test', summary_key: 'private-test-key' }, 'ingress');
+  const result = ingress(ctx, { body: { input: history(20) } });
+  assert.equal(result.code, 'history.processing_failed');
+  assert.match(result.message, /failed during configuration \(Error\)/);
+  assert.ok(!JSON.stringify(result).includes('private-test-key'));
 });
 
 test('only bound full-history Responses requests are processed', () => {

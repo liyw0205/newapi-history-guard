@@ -6,7 +6,7 @@ import { compact, tokenCount } from './compact.mjs';
 export { validateConfig };
 export const meta = {
   apiVersion: 1, key: 'liyw0205_history_guard',
-  name: 'History Guard', version: '0.1.2', author: { name: 'liyw0205' },
+  name: 'History Guard', version: '0.1.3', author: { name: 'liyw0205' },
   description: { en: 'Bound old Responses history by model turns and context budget on selected channels',
     zh: '按渠道处理 Responses 旧历史的模型轮数与上下文预算' },
   configSchema: { type: 'object', properties },
@@ -25,13 +25,16 @@ function eligible(ctx, req, config) {
 function process(ctx, req, allowFetch) {
   const config = configuration(ctx.config);
   if (!eligible(ctx, req, config)) return pass();
+  let stage = 'configuration';
   try {
     validateConfig(config);
     const body = req.body, findings = [];
+    stage = 'turn compaction';
     let input = config.guard_turns ? freeze(body.input, config.window_actions, config.keep_actions) : body.input;
     const originalTurns = countTurns(body.input);
     if (input !== body.input) findings.push(finding('history.turns_removed', originalTurns - countTurns(input)));
     if (config.guard_tokens) {
+      stage = 'token compaction';
       const result = compact({ ...body, input }, config,
         allowFetch && config.summary_mode === 'model' ? request => utils.fetch(request) : undefined);
       input = result.input;
@@ -46,11 +49,14 @@ function process(ctx, req, allowFetch) {
     if (config.guard_turns && turns >= config.max_turns) return reject('history.turns_unresolved',
       'History Guard: protected or unsupported history still exceeds the model-turn budget; use /compact or another channel',
       [...findings, finding('history.model_turns', turns)]);
+    stage = 'patch generation';
     const ops = historyPatch(body, input);
     return { action: 'continue', effects: ops.length ? [{ type: 'json.patch', ops }] : [], findings };
-  } catch {
-    // Never expose history, credentials or summary service responses in errors.
-    return reject('history.processing_failed', 'History Guard could not safely transform this request; check instance settings or compact the client history');
+  } catch (error) {
+    // Report only the internal stage and error class, never user data or exception text.
+    const name = typeof error?.name === 'string' && /^[A-Za-z][A-Za-z0-9]*Error$/.test(error.name)
+      ? error.name : 'Error';
+    return reject('history.processing_failed', `History Guard failed during ${stage} (${name}); check instance settings or compact the client history`);
   }
 }
 

@@ -24,6 +24,9 @@ fixture('unbound-skipped', 'outbound', { ...context(), channel: undefined }, { i
 fixture('previous-response-skipped', 'outbound', context(), { previous_response_id: 'r', input: history(100) });
 fixture('compact-path-skipped', 'outbound', { ...context(), path: '/v1/responses/compact' }, { input: history(100) });
 fixture('ingress-local-no-fetch', 'ingress', context({}, 'ingress'), { input: history(100) });
+fixture('summary-url-normalization-without-web-url', 'outbound', context({ summary_mode: 'model',
+  summary_url: 'https://summary.example.com/v1/chat/completions', summary_model: 'summary-test',
+  summary_key: 'synthetic-key' }), { input: [{ role: 'user', content: 'Short synthetic request' }] });
 fixture('passthrough-egress-rejected', 'egress', context({}, 'egress'), { input: history(100) });
 fixture('o200k-cold-large-estimate', 'outbound', context({ tokenizer: 'o200k_base' }),
   { input: [{ role: 'user', content: ' test'.repeat(70000) }] });
