@@ -17,6 +17,17 @@ export function history(turns, { tool = true, text = 'ok', image = false } = {})
   return items;
 }
 
+// Long agent-only history: model actions and their tool results, no user turn.
+export function modelOnly(turns) {
+  const items = [];
+  for (let i = 0; i < turns; i++) {
+    items.push({ type: 'function_call', call_id: `call_${i}`, name: 'exec_command',
+      arguments: JSON.stringify({ cmd: `test-${i}` }) });
+    items.push({ type: 'function_call_output', call_id: `call_${i}`, output: `${i}: ok` });
+  }
+  return items;
+}
+
 export function context(config = {}, stage = 'outbound') {
   return { stage, format: 'openai_responses', path: '/v1/responses', model: 'test-model', upstreamModel: 'test-model',
     channel: { id: 7, type: 1 }, instance: { id: 'history-guard', name: 'History guard' }, config, attempt: 0 };

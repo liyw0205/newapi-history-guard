@@ -5,10 +5,12 @@ const integer = (en, zh, value, minimum, maximum) => ({
 
 export const properties = {
   enabled: { type: 'boolean', title: label('Enabled', '启用'), default: true },
-  guard_turns: { type: 'boolean', title: label('Guard model turns', '处理模型轮数'), default: true },
-  max_turns: integer('Maximum model turns', '模型轮数上限', 100, 16, 1000),
+  guard_turns: { type: 'boolean', title: label('Guard turns', '处理轮数'), default: true },
+  max_turns: integer('Maximum turns', '轮数上限', 100, 16, 1000),
   window_actions: integer('Freeze window', '冻结窗口轮数', 84, 4, 900),
   keep_actions: integer('Keep recent native turns', '保留近期原生轮数', 6, 2, 64),
+  supplement_user_turns: { type: 'boolean', title: label('Supplement user turns', '补充用户轮数'), default: true },
+  min_user_turns: integer('Minimum user turns', '用户轮数最低值', 2, 2, 5),
 };
 
 export function configuration(input = {}) {

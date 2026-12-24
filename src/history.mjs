@@ -3,6 +3,12 @@ const CALLS = new Set(['function_call', 'custom_tool_call']);
 const OUTPUTS = new Set(['function_call_output', 'custom_tool_call_output']);
 const TEXT = new Set(['input_text', 'output_text', 'refusal']);
 export const MEDIA_REF = /\[media:\d+\]/;
+// Short human-looking continuations used when a long model-only history must
+// contain user turns. They must stay harmless and must never look like a new task.
+export const CONTINUE_MESSAGES = Object.freeze([
+  '继续', '继续刚刚', '继续这个', '继续当前任务', '继续刚才的内容',
+]);
+export const SUPPLEMENT_EVERY = 12;
 
 export function isObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -64,18 +70,37 @@ export function describe(item) {
   return d;
 }
 
-export function countTurns(items) {
+function sideOf(item) {
+  return CALLS.has(item?.type) || item?.type === 'reasoning' ? 'model'
+    : OUTPUTS.has(item?.type) ? 'user'
+    : (!item?.type || item.type === 'message') && ['user', 'assistant'].includes(item?.role)
+      ? item.role === 'assistant' ? 'model' : 'user' : null;
+}
+
+export function countModelTurns(items) {
   let previous = null, count = 0;
   for (const item of items) {
     // Counting needs item types and roles only, never tool text or media bytes.
-    const side = CALLS.has(item?.type) || item?.type === 'reasoning' ? 'model'
-      : OUTPUTS.has(item?.type) ? 'user'
-      : (!item?.type || item.type === 'message') && ['user', 'assistant'].includes(item?.role)
-        ? item.role === 'assistant' ? 'model' : 'user' : null;
+    const side = sideOf(item);
     if (side === 'model' && previous !== 'model') count++;
     if (side) previous = side;
   }
   return count;
+}
+
+export function countUserTurns(items) {
+  let count = 0;
+  for (const item of items) {
+    // One user message is one turn, including quoted-history blocks visible to
+    // the upstream. Tool results are not user messages.
+    if ((!item?.type || item.type === 'message') && item?.role === 'user') count++;
+  }
+  return count;
+}
+
+// The upstream budget counts user messages and model actions in one total.
+export function countTurns(items) {
+  return countModelTurns(items) + countUserTurns(items);
 }
 
 export function stableJSON(value) {
@@ -120,7 +145,8 @@ export function closedSegments(items) {
   const finish = end => {
     if (end <= start) return;
     const part = items.slice(start, end);
-    segments.push({ items: part, start, end, actions: countTurns(part), barrier });
+    segments.push({ items: part, start, end, actions: countModelTurns(part),
+      users: countUserTurns(part), barrier });
     start = end; hasModel = false; barrier = false;
   };
   for (let i = 0; i < items.length; i++) {
@@ -149,22 +175,22 @@ export function freeze(items, windowActions = 84, keepActions = 6) {
   if (countTurns(items) < windowActions + keepActions) return items;
   const { segments, tail } = closedSegments(items);
   const windows = [];
-  let group = [], actions = 0;
+  let group = [], weight = 0;
   const close = () => {
-    if (group.length) windows.push({ segments: group, actions });
-    group = []; actions = 0;
+    if (group.length) windows.push({ segments: group, weight });
+    group = []; weight = 0;
   };
   for (const segment of segments) {
-    group.push(segment); actions += segment.actions;
-    if (actions >= windowActions) close();
+    group.push(segment); weight += segment.actions + segment.users;
+    if (weight >= windowActions) close();
   }
   close();
-  let remaining = windows.reduce((n, w) => n + w.actions, countTurns(tail));
+  let remaining = windows.reduce((n, w) => n + w.weight, countTurns(tail));
   const out = [];
   let changed = false;
   for (const window of windows) {
-    remaining -= window.actions;
-    if (window.actions < windowActions || remaining < keepActions) {
+    remaining -= window.weight;
+    if (window.weight < windowActions || remaining < keepActions) {
       out.push(...window.segments.flatMap(s => s.items)); continue;
     }
     let bucket = [];
@@ -182,5 +208,61 @@ export function freeze(items, windowActions = 84, keepActions = 6) {
   }
   if (!changed) return items;
   out.push(...tail);
+  return out;
+}
+
+// Upstreams that need a minimum number of user messages see long agent
+// histories with none. After a 12-model-turn span without any user message,
+// add one harmless continuation until the configured minimum is reached.
+// A span counts only complete (tool-closed) segments; barriers such as the
+// quoted-history block start a new active window and are not part of a span.
+// After a freeze the active window may be shorter than 12 model turns, so the
+// caller can ask to fill the remaining minimum at recent safe boundaries.
+export function supplementUserTurns(items, minUserTurns, maxTurns = Infinity, fill = false) {
+  if (!Number.isInteger(minUserTurns) || minUserTurns <= 0) return items;
+  let userTurns = countUserTurns(items);
+  if (userTurns >= minUserTurns) return items;
+  const baseTurns = countTurns(items);
+  const { segments } = closedSegments(items);
+  const insertions = new Map();
+  const boundaries = [];
+  let injected = 0, groupActions = 0, groupHasUser = false;
+  const canInject = () => userTurns < minUserTurns && baseTurns + injected + 1 < maxTurns;
+  const addAt = end => {
+    const message = { type: 'message', role: 'user',
+      content: [{ type: 'input_text', text: CONTINUE_MESSAGES[injected % CONTINUE_MESSAGES.length] }] };
+    const at = insertions.get(end);
+    if (at) at.push(message); else insertions.set(end, [message]);
+    injected++; userTurns++;
+  };
+  for (const segment of segments) {
+    if (!segment.actions) continue;
+    boundaries.push(segment.end);
+    groupActions += segment.actions;
+    if (segment.users) groupHasUser = true;
+    if (groupActions < SUPPLEMENT_EVERY) continue;
+    if (!groupHasUser && canInject()) addAt(segment.end);
+    groupActions = 0; groupHasUser = false;
+  }
+  if (fill && userTurns < minUserTurns && boundaries.length) {
+    const used = new Set(insertions.keys());
+    for (let i = boundaries.length - 1; i >= 0 && canInject(); i--) {
+      if (used.has(boundaries[i])) continue;
+      used.add(boundaries[i]);
+      addAt(boundaries[i]);
+    }
+    // Fewer complete groups than needed: keep the minimum at the latest safe
+    // boundary rather than splitting an in-flight tool group.
+    while (canInject()) addAt(boundaries[boundaries.length - 1]);
+  }
+  if (!injected) return items;
+  const out = [];
+  for (let i = 0; i < items.length; i++) {
+    const added = insertions.get(i);
+    if (added) out.push(...added);
+    out.push(items[i]);
+  }
+  const atEnd = insertions.get(items.length);
+  if (atEnd) out.push(...atEnd);
   return out;
 }
