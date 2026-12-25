@@ -1,6 +1,6 @@
 {
   "name": "newapi-history-guard",
-  "version": "0.5.0",
+  "version": "0.7.6",
   "private": true,
   "type": "module",
   "scripts": {
