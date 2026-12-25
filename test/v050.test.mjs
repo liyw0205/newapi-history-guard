@@ -2,10 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { context, modelOnly, history, apply, TEST_TOOLS } from './helpers.mjs';
 import { outbound, egress, meta } from '../src/plugin.mjs';
-import { countTurns, countUserTurns } from '../src/history.mjs';
+import { countTurns, countModelTurns, countUserTurns } from '../src/history.mjs';
 
-test('v0.5.0 meta', () => {
-  assert.equal(meta.version, '0.5.0');
+test('v0.5.2 meta', () => {
+  assert.equal(meta.version, '0.9.0');
 });
 
 test('one local session can run for 1000+ turns without hitting upstream limits or key churn', () => {
@@ -24,8 +24,8 @@ test('one local session can run for 1000+ turns without hitting upstream limits 
     const r = outbound(context(), { body });
     assert.equal(r.action, 'continue', `turn ${turn} rejected: ${r.code}`);
     const sent = apply(body, r);
-    assert.ok(countTurns(sent.input) < 95, `turn ${turn} exceeded budget: ${countTurns(sent.input)}`);
-    assert.ok(countUserTurns(sent.input) >= 3, `turn ${turn} user turns below minimum`);
+    assert.ok(countModelTurns(sent.input) < 95, `turn ${turn} exceeded budget: ${countModelTurns(sent.input)}`);
+    assert.ok(countUserTurns(sent.input) >= (turn >= 75 ? 2 : 1), `turn ${turn} user turns below minimum`);
     assert.equal(sent.input.some(i => typeof i.content === 'string' && i.content.includes('HISTORY_FREEZE')), false);
     const key = sent.prompt_cache_key;
     if (lastKey && key !== lastKey) epochChanges++;

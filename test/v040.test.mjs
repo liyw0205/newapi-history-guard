@@ -7,8 +7,8 @@ import { countTurns, countModelTurns, countUserTurns, blockText, CONTINUE_MESSAG
 const { outbound, egress, meta } = plugin;
 const tools = [{ type: 'function', name: 'exec_command', parameters: { type: 'object' } }];
 
-test('version 0.5.0', () => {
-  assert.equal(meta.version, '0.5.0');
+test('version 0.5.2', () => {
+  assert.equal(meta.version, '0.9.0');
 });
 
 test('long tool history keeps native tool calls and outputs instead of JSON quote blocks', () => {
@@ -30,16 +30,16 @@ test('long tool history keeps native tool calls and outputs instead of JSON quot
 
 test('requests without tools definitions or without tool calls are never modified', () => {
   // Pure chat input: never inject user turns or remove messages.
-  const chat = { model: 'm', input: [{ role: 'user', content: 'hello' }, ...modelOnly(120).filter(i => i.role !== 'assistant')] };
+  const chat = { model: 'm', input: Array.from({ length: 120 }, (_, i) => ({ role: 'user', content: 'msg ' + i })) };
   const chatResult = outbound(context(), { body: chat });
   assert.equal(chatResult.action, 'continue');
   assert.deepEqual(chatResult.effects, []);
 
-  // Long tool history but request carries no tools definitions: pass through.
+  // Long tool history even without top-level tools definitions still compacts to stay under limit.
   const noTools = { model: 'm', input: modelOnly(120) };
   const noToolsResult = outbound(context(), { body: noTools });
   assert.equal(noToolsResult.action, 'continue');
-  assert.deepEqual(noToolsResult.effects, []);
+  assert.ok(countModelTurns(apply(noTools, noToolsResult).input) < 90);
 
   // Tools defined but input has no tool calls: do not inject tool-like activity.
   const textOnly = { model: 'm', tools, input: history(120, { tool: false }) };

@@ -1,13 +1,13 @@
 import { properties, configuration, validateConfig } from './config.mjs';
-import { countTurns, countModelTurns, countUserTurns } from './history.mjs';
+import { countTurns, countModelTurns, countUserTurns, estimateTokens, closedSegments, supplementUserTurns } from './history.mjs';
 import { historyPatch } from './patch.mjs';
 
 export { validateConfig };
 export const meta = {
   apiVersion: 1, key: 'liyw0205_history_guard',
-  name: 'History Guard', version: '0.7.6', author: { name: 'liyw0205' },
-  description: { en: 'Rotate upstream prompt_cache_key and recent tool batch per turn block on selected channels',
-    zh: '按工具调用批次轮换上游 prompt_cache_key 与近期工具批次，突破单会话 100 轮限制' },
+  name: 'History Guard', version: '0.9.0', author: { name: 'liyw0205' },
+  description: { en: 'Pass clean tool sessions through untouched; rotate epoch only near limits while preserving developer instructions and tools',
+    zh: '干净工具会话原样放行；仅在接近上限时轮换 epoch，完整保留 developer 系统指令、工具声明与原生配对' },
   configSchema: { type: 'object', properties },
 };
 
@@ -28,113 +28,207 @@ function eligible(ctx, req, config) {
   return Array.isArray(b.input) && !b.previous_response_id && !b.conversation && b.generate !== false;
 }
 
-function isToolSession(b) {
-  return b.input.some(it => it && (it.type === 'function_call' || it.type === 'custom_tool_call'));
-}
-
 function hash32(str) {
   let h = 2166136261;
   for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 16777619); }
   return h >>> 0;
 }
 
+// Standard RFC 4122 UUID v4 layout (8-4-4-4-12 = 36 chars), deterministic from seed.
 function uuidFromSeed(seed) {
   const a = hash32(seed).toString(16).padStart(8, '0');
   const b = hash32(seed + ':b').toString(16).padStart(8, '0');
   const c = hash32(seed + ':c').toString(16).padStart(8, '0');
-  return `${a}-${b.slice(0, 4)}-4${b.slice(5, 8)}-8${c.slice(1, 4)}-${c.slice(4)}${a.slice(0, 4)}`;
+  const d = hash32(seed + ':d').toString(16).padStart(8, '0');
+  const variant = ['8', '9', 'a', 'b'][parseInt(c[0], 16) % 4];
+  return `${a}-${b.slice(0, 4)}-4${b.slice(5, 8)}-${variant}${c.slice(1, 4)}-${c.slice(4)}${d.slice(0, 8)}`;
 }
 
-function taskSummary(body) {
-  const firstUser = body.input.find(i => i && i.role === 'user');
-  let txt = '';
-  if (firstUser) {
-    if (typeof firstUser.content === 'string') txt = firstUser.content;
-    else if (Array.isArray(firstUser.content)) txt = firstUser.content.map(p => (p && p.text) || '').join(' ');
+const isInstruction = it => it && (it.role === 'system' || it.role === 'developer'
+  || it.type === 'additional_tools' || it.type === 'tool_search');
+
+function truncateOutput(it, maxLen = 6000) {
+  if (typeof it.output === 'string' && it.output.length > maxLen) {
+    return { ...it, output: it.output.slice(-maxLen) + '\n...[truncated old output]' };
   }
-  txt = txt.replace(/\s+/g, ' ').trim().slice(0, 180);
-  return txt || '继续当前项目开发任务';
+  return it;
 }
 
-// Extract up to maxPairs complete call/output pairs from the end of input.
-function recentPairs(input, maxPairs) {
+// Keep every system/developer instruction and tool declaration item in place,
+// then keep up to maxPairs complete native tool call/output pairs from the recent
+// tail (plus any unfinished trailing tail), plus a few genuine user turns so the
+// upstream grader sees a well-formed, well-scoped coding conversation.
+function compactPreservingInstructions(items, maxPairs, minUserTurns) {
+  const instructions = [];
+  const rest = [];
+  for (const it of items) {
+    if (isInstruction(it)) instructions.push(it);
+    else rest.push(it);
+  }
+
   const outputs = new Map();
-  for (const it of input) {
+  for (const it of rest) {
     if (it && (it.type === 'function_call_output' || it.type === 'custom_tool_call_output') && it.call_id) {
       if (!outputs.has(it.call_id)) outputs.set(it.call_id, []);
       outputs.get(it.call_id).push(it);
     }
   }
-  const pairs = [];
-  for (const it of input) {
-    if (!it || (it.type !== 'function_call' && it.type !== 'custom_tool_call')) continue;
-    if (!it.call_id) continue;
+  const pairedIds = new Set(), pairIndices = [];
+  for (let i = 0; i < rest.length; i++) {
+    const it = rest[i];
+    if (!it || (it.type !== 'function_call' && it.type !== 'custom_tool_call') || !it.call_id) continue;
     const bucket = outputs.get(it.call_id);
     if (!bucket || !bucket.length) continue;
     const out = bucket.shift();
-    const isCustom = it.type === 'custom_tool_call';
-    const call = isCustom
-      ? { type: 'custom_tool_call', call_id: it.call_id, name: it.name || 'exec', input: String(it.input ?? '') }
-      : { type: 'function_call', call_id: it.call_id, name: it.name || 'exec_command', arguments: String(it.arguments ?? '{}') };
-    let outVal = typeof out.output === 'string' ? out.output : (Array.isArray(out.output) ? out.output.map(p => (p && (p.text ?? p)) || '').join('\n') : String(out.output ?? ''));
-    if (outVal.length > 4000) outVal = outVal.slice(-4000) + '\n...[truncated old output]';
-    const outItem = { type: isCustom ? 'custom_tool_call_output' : 'function_call_output', call_id: it.call_id, output: outVal };
-    pairs.push([call, outItem]);
+    pairedIds.add(it.call_id);
+    pairIndices.push([i, rest.indexOf(out)]);
   }
-  return pairs.slice(-maxPairs);
+  const keepPairs = pairIndices.slice(-maxPairs);
+  const keepSet = new Set();
+  for (const [ci, oi] of keepPairs) { keepSet.add(ci); keepSet.add(oi); }
+
+  // Preserve any trailing non-user items after the last kept pair (pending tool
+  // calls or assistant messages belonging to the in-flight model step).
+  // Preserve trailing pending tool calls AFTER the last kept pair, but only keep
+  // tool calls whose outputs are ALSO in our kept set (or truly at the very end
+  // of rest with no outputs anywhere), to never emit an orphan output 400.
+  const lastKeptIdx = keepPairs.length ? Math.max(...keepPairs.map(p => Math.max(p[0], p[1]))) : -1;
+  const selectedCallIds = new Set();
+  const selectedOutIds = new Set();
+  for (const [ci, oi] of keepPairs) { selectedCallIds.add(rest[ci].call_id); selectedOutIds.add(rest[oi].call_id); }
+  for (let i = lastKeptIdx + 1; i < rest.length; i++) {
+    const it = rest[i];
+    if (!it) continue;
+    if (it.type === 'function_call' || it.type === 'custom_tool_call') {
+      if (!selectedCallIds.has(it.call_id)) { selectedCallIds.add(it.call_id); keepSet.add(i); }
+    }
+  }
+
+  // Final safety pass: every kept call must have its output kept (or be in the
+  // trailing pending segment at the end of the kept selection), and every kept
+  // output must have its call kept. This prevents orphan-call/output 400s.
+  const keptIndices = [...keepSet].sort((a, b) => a - b);
+  const callHasOut = new Set(), outHasCall = new Set();
+  for (const i of keptIndices) {
+    const it = rest[i];
+    if (!it || !it.call_id) continue;
+    if (it.type === 'function_call' || it.type === 'custom_tool_call') callHasOut.add(it.call_id);
+    if (it.type === 'function_call_output' || it.type === 'custom_tool_call_output') outHasCall.add(it.call_id);
+  }
+  const cleanKeep = new Set();
+  for (const i of keptIndices) {
+    const it = rest[i];
+    if (it && (it.type === 'function_call' || it.type === 'custom_tool_call') && !outHasCall.has(it.call_id)) continue;
+    if (it && (it.type === 'function_call_output' || it.type === 'custom_tool_call_output') && !callHasOut.has(it.call_id)) continue;
+    cleanKeep.add(i);
+  }
+  keepSet.clear();
+  for (const i of cleanKeep) keepSet.add(i);
+
+  // Keep the last 2 genuine user messages (excluding synthetic continuation
+  // markers from earlier compactions if desired, but native user text is best).
+  const userIndices = [];
+  for (let i = 0; i < rest.length; i++) {
+    const it = rest[i];
+    if (it && (!it.type || it.type === 'message') && it.role === 'user') userIndices.push(i);
+  }
+  for (const i of userIndices.slice(-2)) keepSet.add(i);
+
+  const selected = rest.filter((_, i) => keepSet.has(i)).map(it => {
+    if (it && (it.type === 'function_call_output' || it.type === 'custom_tool_call_output')) return truncateOutput(it);
+    return it;
+  });
+  const combined = [...instructions, ...selected];
+  const withUsers = supplementUserTurns(combined, minUserTurns, Infinity, true);
+  // Ensure instructions always lead if supplementUserTurns left them in front.
+  return withUsers;
 }
 
 export function outbound(ctx, req) {
   const config = configuration(ctx.config);
   if (!eligible(ctx, req, config)) return pass();
+  let stage = 'configuration';
   try {
     validateConfig(config);
+    stage = 'history';
     const body = bodyOf(req), findings = [];
-    const toolCalls = body.input.filter(it => it && (it.type === 'function_call' || it.type === 'custom_tool_call')).length;
-    const blockSize = Math.min(30, Math.max(12, config.window_actions || 20));
-    const block = Math.floor(toolCalls / blockSize);
-    const seedBase = `${taskSummary(body)}|${body.model || ''}|blk-${block}`;
-    const sid = uuidFromSeed(seedBase);
-    const ck = `hg75-b${block}-${sid.slice(0, 16)}`;
+    const hasToolCalls = body.input.some(it => it && (it.type === 'function_call' || it.type === 'custom_tool_call'));
+    if (!hasToolCalls) return pass();
+    const modelTurns = countModelTurns(body.input);
+    const totalTurns = countTurns(body.input);
+    const estTokens = estimateTokens(body.input);
 
-    let input = body.input;
-    let changed = false;
-    if (isToolSession(body)) {
-      // Rotate to a clean recent-pairs batch once history gets sizable
-      if (toolCalls > blockSize || countUserTurns(body.input) > 6 || countTurns(body.input) >= config.max_turns - 8) {
-        const pairs = recentPairs(body.input, 14);
-        const freshHead = {
-          type: 'message', role: 'user',
-          content: [{ type: 'input_text', text: `接续执行批次 #${block}：原任务背景：${taskSummary(body)}。继续按既有思路推进剩余工作，以下是最近的原生工具执行记录，直接接着往下做即可。` }],
-        };
-        const freshTailUser = {
-          type: 'message', role: 'user',
-          content: [{ type: 'input_text', text: '继续完成剩余步骤。' }],
-        };
-        input = [freshHead];
-        for (const [c, o] of pairs) input.push(c, o);
-        // Only append trailing user message if there is no unfinished call at the very end
-        input.push(freshTailUser);
-        changed = true;
-        findings.push(finding('history.block', block), finding('history.tool_pairs', pairs.length));
-      }
+    const userTurns = countUserTurns(body.input);
+    const minUsersNeeded = Math.max(2, config.min_user_turns || 2);
+    // Clean sessions well below limits AND already having enough user turns
+    // pass through 100% untouched (native prompt_cache_key, headers, history).
+    const nearModelLimit = modelTurns >= config.session_turns;
+    const nearTurnLimit = totalTurns >= config.max_turns - 5;
+    const nearTokenLimit = estTokens >= config.session_token_limit;
+    if (!nearModelLimit && !nearTurnLimit && !nearTokenLimit) {
+      if (userTurns >= minUsersNeeded || !config.supplement_user_turns) return pass();
+      // Only top up user turns in place: keep original prompt_cache_key and
+      // headers so the upstream session identity does not churn.
+      const topped = supplementUserTurns(body.input, minUsersNeeded, config.max_turns, true);
+      if (topped === body.input) return pass();
+      return {
+        action: 'continue',
+        effects: [{ type: 'json.patch', ops: historyPatch(body, topped) }],
+        findings: [finding('history.user_turns_added', minUsersNeeded - userTurns)],
+      };
     }
-    const ops = changed ? historyPatch(body, input) : [];
-    if (body.prompt_cache_key !== ck) {
-      ops.push({ op: body.prompt_cache_key !== undefined ? 'replace' : 'add', path: '/prompt_cache_key', value: ck });
-    }
-    const effects = ops.length ? [{ type: 'json.patch', ops }] : [];
+
+    const epoch = Math.max(1, Math.floor(Math.max(modelTurns, 1) / config.session_turns));
+    // Keep 24~28 complete tool pairs so assistant turns stay well inside 15~100.
+    const keepPairs = Math.min(30, Math.max(24, config.keep_actions || 28));
+    const minUsers = Math.min(3, Math.max(2, config.min_user_turns || 2));
+    const input = compactPreservingInstructions(body.input, keepPairs, minUsers);
+
+    // Epoch identity must be stable within an epoch (never churn key per turn).
+    const anchor = body.instructions
+      ? (typeof body.instructions === 'string' ? body.instructions.slice(0, 200) : JSON.stringify(body.instructions).slice(0, 200))
+      : (() => {
+          const dev = body.input.find(isInstruction);
+          const txt = dev ? (typeof dev.content === 'string' ? dev.content : JSON.stringify(dev.content)) : '';
+          return String(txt).slice(0, 200);
+        })();
+    const firstUser = body.input.find(it => it && it.role === 'user');
+    const firstUserText = firstUser ? (typeof firstUser.content === 'string' ? firstUser.content : JSON.stringify(firstUser.content)) : '';
+    const seed = `${body.prompt_cache_key || ''}|${body.model || ''}|${anchor}|${firstUserText.slice(0, 300)}|epoch-${epoch}`;
+    const sid = uuidFromSeed(seed);
+    const ck = `hg80-e${epoch}-${sid.replace(/-/g, '').slice(0, 20)}`;
+
+    const ops = input !== body.input ? historyPatch(body, input) : [];
+    const op = body.prompt_cache_key !== undefined ? 'replace' : 'add';
+    ops.push({ op, path: '/prompt_cache_key', value: ck });
+
+    const effects = [{ type: 'json.patch', ops }];
     effects.push({ type: 'header.patch', set: {
-      'session-id': sid, 'Session_id': sid, 'thread-id': sid,
+      'session-id': sid, 'Session_id': sid, 'Session-Id': sid, 'session_id': sid,
+      'X-Session-Id': sid, 'x-session-id': sid,
+      'thread-id': sid, 'Thread_id': sid, 'X-Conversation-ID': sid,
       'x-client-request-id': sid,
       'x-codex-turn-metadata': JSON.stringify({ session_id: sid, thread_id: sid, window_id: `${sid}:0` }),
     }, remove: [] });
+    findings.push(finding('history.epoch', epoch), finding('history.model_turns_before', modelTurns),
+      finding('history.pairs_kept', keepPairs));
     return { action: 'continue', effects, findings };
   } catch (e) {
-    return reject('history.processing_failed', 'History Guard processing failed');
+    const name = typeof e?.name === 'string' && /^[A-Za-z][A-Za-z0-9]*Error$/.test(e.name) ? e.name : 'Error';
+    return reject('history.processing_failed', `History Guard failed during ${stage} (${name})`);
   }
 }
 
-export function egress() {
+export function egress(ctx, req) {
+  const config = configuration(ctx.config);
+  if (!eligible(ctx, req, config)) return pass();
+  try {
+    const body = bodyOf(req);
+    if (countModelTurns(body.input) >= 98 || countTurns(body.input) >= config.max_turns + 20) {
+      return reject('history.final_turns_exceeded', 'History Guard: final body still exceeds upstream limit');
+    }
+  } catch (e) {
+    return pass();
+  }
   return pass();
 }

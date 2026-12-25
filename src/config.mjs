@@ -8,11 +8,11 @@ export const properties = {
   guard_turns: { type: 'boolean', title: label('Guard turns', '处理轮数'), default: true },
   max_turns: integer('Maximum turns', '轮数上限', 95, 16, 1000),
   window_actions: integer('Block tool calls', '每批工具调用数', 20, 12, 30),
-  keep_actions: integer('Keep recent native turns', '保留近期原生轮数', 24, 4, 64),
+  keep_actions: integer('Keep recent native turns', '保留近期原生轮数', 28, 16, 64),
   supplement_user_turns: { type: 'boolean', title: label('Supplement user turns', '补充用户轮数'), default: true },
-  min_user_turns: integer('Minimum user turns', '用户轮数最低值', 3, 2, 5),
-  session_turns: integer('Rotate upstream session every N model turns', '每满多少模型轮换上游会话标识', 70, 20, 95),
-  session_token_limit: integer('Rotate upstream session at input token estimate', '估算输入达到多少 tokens 换上游会话标识', 200000, 40000, 240000),
+  min_user_turns: integer('Minimum user turns', '用户轮数最低值', 2, 2, 5),
+  session_turns: integer('Rotate upstream session every N model turns', '每满多少模型轮换上游会话标识', 82, 20, 95),
+  session_token_limit: integer('Rotate upstream session at input token estimate', '估算输入达到多少 tokens 换上游会话标识', 190000, 40000, 240000),
   max_input_tokens: integer('Maximum estimated input tokens per upstream request', '单次请求允许的最大估算输入 tokens', 220000, 50000, 240000),
 };
 
