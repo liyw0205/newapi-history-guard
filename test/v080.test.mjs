@@ -21,7 +21,7 @@ const codexShaped = modelTurns => {
 };
 
 test('version 0.8.0 and clean sessions pass through with zero mutations', () => {
-  assert.equal(meta.version, '0.9.6');
+  assert.equal(meta.version, '0.9.7');
   for (const turns of [1, 15, 40, 69]) {
     const body = codexShaped(turns);
     const result = outbound(context({ session_turns: 70, normalize_cache_key: false }), { body });

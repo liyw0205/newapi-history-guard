@@ -5,7 +5,7 @@ import { outbound, egress, meta } from '../src/plugin.mjs';
 import { countTurns, countModelTurns, countUserTurns } from '../src/history.mjs';
 
 test('v0.5.2 meta', () => {
-  assert.equal(meta.version, '0.9.6');
+  assert.equal(meta.version, '0.9.7');
 });
 
 test('one local session can run for 1000+ turns without hitting upstream limits or key churn', () => {

@@ -20,6 +20,7 @@ export const properties = {
   custom_redact_patterns: { type: 'string', title: label('Custom redact regex patterns (one per line)', '自定义脱敏正则（每行一个，可匹配上游特定敏感词）'), default: '' },
   normalize_cache_key: { type: 'boolean', title: label('Map prompt_cache_key to stable native UUID', '将 prompt_cache_key 统一映射为官方原生 UUID（避开非 UUID key 风控与已拉黑 key）'), default: true },
   key_namespace: { type: 'string', title: label('Key namespace salt (bump to reset all upstream session keys)', '上游会话命名空间盐值（修改此值可让所有会话一键脱离上游黑名单）'), default: 'ns1' },
+  official_codex_ua: { type: 'boolean', title: label('Set official Codex CLI User-Agent header', '设置官方 Codex CLI User-Agent 与 Originator 请求头（避免上游拒绝第三方客户端）'), default: true },
 };
 
 export function configuration(input = {}) {

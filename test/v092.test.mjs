@@ -99,5 +99,5 @@ test('clean sessions without secrets or epoch trigger still pass 100% untouched'
   const r = outbound(context({ normalize_cache_key: false }), { body });
   assert.deepEqual(r.effects, []);
   assert.deepEqual(body, snapshot);
-  assert.equal(meta.version, '0.9.6');
+  assert.equal(meta.version, '0.9.7');
 });

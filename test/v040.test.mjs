@@ -8,7 +8,7 @@ const { outbound, egress, meta } = plugin;
 const tools = [{ type: 'function', name: 'exec_command', parameters: { type: 'object' } }];
 
 test('version 0.5.2', () => {
-  assert.equal(meta.version, '0.9.6');
+  assert.equal(meta.version, '0.9.7');
 });
 
 test('long tool history keeps native tool calls and outputs instead of JSON quote blocks', () => {

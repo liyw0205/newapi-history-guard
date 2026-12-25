@@ -7,7 +7,7 @@ import { nativeIdentityEffect, sessionUuidFromSeed } from './identity.mjs';
 export { validateConfig };
 export const meta = {
   apiVersion: 1, key: 'liyw0205_history_guard',
-  name: 'History Guard', version: '0.9.6', author: { name: 'liyw0205' },
+  name: 'History Guard', version: '0.9.7', author: { name: 'liyw0205' },
   description: { en: 'Pass clean tool sessions through untouched; rotate epoch only near limits while preserving developer instructions and tools',
     zh: '干净工具会话原样放行；仅在接近上限时轮换 epoch，完整保留 developer 系统指令、工具声明与原生配对' },
   configSchema: { type: 'object', properties },
@@ -278,6 +278,11 @@ export function outbound(ctx, req) {
       const headerPatch = eff.headerPatch;
       if (!config.native_session_headers) {
         headerPatch.set = { 'session-id': sid, 'x-client-request-id': sid };
+      }
+      if (config.official_codex_ua) {
+        headerPatch.set['user-agent'] = 'codex_cli_rs/0.180.0 (Ubuntu 24.4.0; x86_64)';
+        headerPatch.set['User-Agent'] = 'codex_cli_rs/0.180.0 (Ubuntu 24.4.0; x86_64)';
+        headerPatch.set['originator'] = 'codex_cli_rs';
       }
       return {
         action: 'continue',
