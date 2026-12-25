@@ -62,7 +62,7 @@ test('supplementing adds harmless user turns at 12-model-turn spans only when ne
   assert.equal(added.length, 2);
   for (const item of added) {
     assert.ok(CONTINUE_MESSAGES.includes(blockText(item)));
-    assert.ok(blockText(item).length <= 8);
+    assert.ok(blockText(item).length >= 6 && blockText(item).length <= 24);
   }
   // The first added message follows the 12th complete model action.
   const first = capped.findIndex(item => item.role === 'user');

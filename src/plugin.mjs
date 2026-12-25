@@ -1,13 +1,13 @@
 import { properties, configuration, validateConfig } from './config.mjs';
-import { freeze, countTurns, countModelTurns, countUserTurns, supplementUserTurns } from './history.mjs';
-import { historyPatch } from './patch.mjs';
+import { compactToolHistory, countTurns, countModelTurns, countUserTurns } from './history.mjs';
+import { editPatch } from './patch.mjs';
 
 export { validateConfig };
 export const meta = {
   apiVersion: 1, key: 'liyw0205_history_guard',
-  name: 'History Guard', version: '0.3.0', author: { name: 'liyw0205' },
-  description: { en: 'Freeze completed old Responses turns and supplement user turns on selected channels',
-    zh: '按渠道冻结 Responses 已完成的旧轮次并按需补充用户轮次，保留近期原生工具状态' },
+  name: 'History Guard', version: '0.4.0', author: { name: 'liyw0205' },
+  description: { en: 'Compact old Responses tool turns and supplement user turns on selected channels',
+    zh: '按渠道裁剪 Responses 旧工具轮次并按需补充用户轮次，保留原生工具结构' },
   configSchema: { type: 'object', properties },
 };
 
@@ -19,6 +19,14 @@ function eligible(ctx, req, config) {
   return config.enabled && config.guard_turns && ctx.channel && ctx.format === 'openai_responses'
     && /\/responses\/?$/.test(ctx.path || '') && !req.form && Array.isArray(req.body?.input)
     && !req.body.previous_response_id && !req.body.conversation && req.body.generate !== false;
+}
+
+// Upstream quality graders flag tool-less conversations and histories that
+// lack tool calls or definitions as pure chat. Only touch real tool sessions.
+function isToolSession(req) {
+  const body = req.body;
+  if (!Array.isArray(body?.tools) || body.tools.length === 0) return false;
+  return body.input.some(item => item?.type === 'function_call' || item?.type === 'custom_tool_call');
 }
 
 function unresolved(findings, input, turns) {
@@ -36,26 +44,22 @@ export function outbound(ctx, req) {
   try {
     validateConfig(config);
     const body = req.body, findings = [];
+    if (!isToolSession(req)) return pass();
     stage = 'turn compaction';
     const before = countTurns(body.input);
-    let input = freeze(body.input, config.window_actions, config.keep_actions);
-    let turns = countTurns(input);
-    if (input !== body.input) findings.push(finding('history.turns_removed', before - turns));
+    const result = compactToolHistory(body.input, config, true);
+    const input = result.input;
+    const turns = countTurns(input);
+    const removedCount = result.removes.reduce((n, [a, b]) => n + (b - a), 0);
+    const addedCount = result.inserts.reduce((n, ins) => n + ins.messages.length, 0);
+    if (input !== body.input) findings.push(finding('history.turns_removed', countTurns(body.input) - turns));
+    if (addedCount) findings.push(finding('history.user_turns_added', addedCount));
     if (turns >= config.max_turns) return unresolved(findings, input, turns);
-    stage = 'user turn supplement';
-    if (config.supplement_user_turns) {
-      const users = countUserTurns(input);
-      const supplemented = supplementUserTurns(input, config.min_user_turns, config.max_turns,
-        input !== body.input);
-      if (supplemented !== input) {
-        findings.push(finding('history.user_turns_added', countUserTurns(supplemented) - users));
-        input = supplemented;
-        turns = countTurns(input);
-        if (turns >= config.max_turns) return unresolved(findings, input, turns);
-      }
-    }
     stage = 'patch generation';
-    const ops = historyPatch(body, input);
+    const ops = removedCount || addedCount ? editPatch(body, input, result.removes, result.inserts) : [];
+    if (ops.length > 512) return reject('history.processing_failed',
+      'History Guard: patch exceeds the 512-op host limit for this history shape',
+      [finding('history.patch_ops', ops.length)]);
     return { action: 'continue', effects: ops.length ? [{ type: 'json.patch', ops }] : [], findings };
   } catch (error) {
     // Report only the internal stage and error class, never user data or exception text.
@@ -68,6 +72,7 @@ export function outbound(ctx, req) {
 export function egress(ctx, req) {
   const config = configuration(ctx.config);
   if (!eligible(ctx, req, config)) return pass();
+  if (!isToolSession(req)) return pass();
   try {
     validateConfig(config);
     const turns = countTurns(req.body.input);

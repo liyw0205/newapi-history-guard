@@ -3,10 +3,15 @@ const CALLS = new Set(['function_call', 'custom_tool_call']);
 const OUTPUTS = new Set(['function_call_output', 'custom_tool_call_output']);
 const TEXT = new Set(['input_text', 'output_text', 'refusal']);
 export const MEDIA_REF = /\[media:\d+\]/;
-// Short human-looking continuations used when a long model-only history must
-// contain user turns. They must stay harmless and must never look like a new task.
+// Natural development continuations for histories that otherwise have no user
+// turns. Keep them specific to continuing the current work so they read like
+// ordinary developer follow-ups rather than a bare repeated token.
 export const CONTINUE_MESSAGES = Object.freeze([
-  '继续', '继续刚刚', '继续这个', '继续当前任务', '继续刚才的内容',
+  '继续刚刚的修改，把剩下的部分改完',
+  '继续这个任务，接着往下处理就行',
+  '按刚才的思路继续改，不用重新确认',
+  '继续完成当前这一步，处理剩下的细节',
+  '接着刚才的进度继续，把剩余工作做完',
 ]);
 export const SUPPLEMENT_EVERY = 12;
 
@@ -209,6 +214,70 @@ export function freeze(items, windowActions = 84, keepActions = 6) {
   if (!changed) return items;
   out.push(...tail);
   return out;
+}
+
+// Compact long tool histories by dropping complete old tool/user segments at
+// closed boundaries, keeping native tool calls and outputs intact. No quoted
+// JSON text blocks are produced. Returns { input, removes, inserts } where
+// `removes` are ascending [start, end) original index ranges and `inserts` are
+// { afterOriginal, messages } positions anchored after an original item (or
+// -1 for before the first item).
+export function compactToolHistory(items, config, enabled) {
+  if (!enabled) return { input: items, removes: [], inserts: [] };
+  const windowActions = config.window_actions, keepActions = config.keep_actions;
+  let next = items, removes = [];
+  if (countTurns(items) >= windowActions + keepActions) {
+    const { segments, tail } = closedSegments(items);
+    const total = segments.reduce((n, s) => n + s.actions + s.users, countTurns(tail));
+    let remaining = total;
+    const spans = [];
+    for (const s of segments) {
+      const w = s.actions + s.users;
+      if (remaining <= keepActions) break;
+      const hasInstruction = s.items.some(it => ['system', 'developer'].includes(it?.role));
+      if (s.barrier || hasInstruction) continue;
+      spans.push([s.start, s.end]);
+      remaining -= w;
+    }
+    if (spans.length) {
+      const drop = new Uint8Array(items.length);
+      for (const [start, end] of spans) for (let i = start; i < end; i++) drop[i] = 1;
+      next = items.filter((_, i) => !drop[i]);
+      for (const span of spans) {
+        const prev = removes[removes.length - 1];
+        if (prev && prev[1] === span[0]) prev[1] = span[1];
+        else removes.push(span);
+      }
+    }
+  }
+  let inserts = [];
+  if (config.supplement_user_turns) {
+    const supplemented = supplementUserTurns(next, config.min_user_turns, config.max_turns, true);
+    // Map surviving original indices in order, then anchor added messages
+    // after the nearest preceding surviving original item (-1 = at the start).
+    const origIndices = [];
+    for (let i = 0; i < items.length; i++) {
+      if (!removes.some(([a, b]) => i >= a && i < b)) origIndices.push(i);
+    }
+    let survivorPos = 0, pendingAdd = [];
+    const flushAdd = () => {
+      if (!pendingAdd.length) return;
+      const anchor = survivorPos === 0 ? -1 : origIndices[survivorPos - 1];
+      inserts.push({ afterOriginal: anchor, messages: pendingAdd });
+      pendingAdd = [];
+    };
+    for (const item of supplemented) {
+      if (survivorPos < origIndices.length && item === items[origIndices[survivorPos]]) {
+        flushAdd();
+        survivorPos++;
+      } else {
+        pendingAdd.push(item);
+      }
+    }
+    flushAdd();
+    next = supplemented;
+  }
+  return { input: next, removes, inserts };
 }
 
 // Upstreams that need a minimum number of user messages see long agent

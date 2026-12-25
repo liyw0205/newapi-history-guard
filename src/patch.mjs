@@ -45,3 +45,38 @@ export function historyPatch(body, input) {
   return [{ op: 'add', path: '/' + scratch, value }, ...copies,
     { op: 'move', from: '/' + scratch, path: '/input' }];
 }
+
+// Minimal positional patch: remove whole closed segments and insert only the
+// small continuation messages. Surviving original items are never serialized,
+// so large tool outputs and media stay untouched in place.
+export function editPatch(body, input, removes, inserts) {
+  const totalRemoved = removes.reduce((n, [a, b]) => n + (b - a), 0);
+  // Large compaction: replace once (1 op). Media bytes are copied back from
+  // their original paths into a staging array first, then moved atomically.
+  if (totalRemoved > 64) {
+    return historyPatch(body, input);
+  }
+  const raw = JSON.stringify(body.input);
+  if (!MEDIA_REF.test(raw)) return [{ op: 'replace', path: '/input', value: input }];
+  const ops = [];
+  // Apply insertions and removals from the end of the array backwards so
+  // indices refer to the current array at each step.
+  const steps = [];
+  for (const [start, end] of removes) steps.push({ pos: start, kind: 'remove', count: end - start });
+  for (const ins of inserts) {
+    steps.push({ pos: ins.afterOriginal < 0 ? 0 : ins.afterOriginal + 1, kind: 'add', values: ins.messages });
+  }
+  steps.sort((a, b) => b.pos - a.pos || (a.kind === 'remove' ? -1 : 1));
+  for (const step of steps) {
+    if (step.kind === 'remove') {
+      for (let i = step.pos + step.count - 1; i >= step.pos; i--) {
+        ops.push({ op: 'remove', path: `/input/${i}` });
+      }
+    } else {
+      for (let i = step.values.length - 1; i >= 0; i--) {
+        ops.push({ op: 'add', path: `/input/${step.pos}`, value: step.values[i] });
+      }
+    }
+  }
+  return ops;
+}

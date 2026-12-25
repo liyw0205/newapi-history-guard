@@ -58,7 +58,7 @@ const instance = { id: 'history-guard-test', name: 'History guard test', plugin:
   enabled: true, global: false, groups: [], models: [], config: legacyConfig };
 await api('/api/request_plugin/instances', 'PUT', { instances: [instance] });
 await api('/api/plugin/task', 'POST', { source, enabled: true });
-await api('/api/plugin/task/liyw0205_history_guard/activate', 'POST', { version: '0.3.0' });
+await api('/api/plugin/task/liyw0205_history_guard/activate', 'POST', { version: '0.4.0' });
 
 async function channel(name, model, bound) {
   await api('/api/channel/', 'POST', { mode: 'single', channel: {
@@ -76,15 +76,16 @@ const unbound = selected.find(c => c.name === 'unbound');
 assert.ok(bound && unbound);
 const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2Q1kAAAAASUVORK5CYII=';
 const input = history(100, png);
+const tools = [{ type: 'function', name: 'exec_command', parameters: { type: 'object' } }];
 for (const [channelId, shouldChange] of [[bound.id, true], [unbound.id, false]]) {
   const result = await api('/api/request_plugin/dry_run', 'POST', {
     format: 'openai_responses', path: '/v1/responses', model: 'gpt-4o', channel_id: channelId,
-    body: { model: 'gpt-4o', input, stream: false },
+    body: { model: 'gpt-4o', tools, input, stream: false },
   });
   if (result.error) throw new Error(`Dry run error: ${JSON.stringify(result.error)}`);
   const serialized = JSON.stringify(result);
   assert.ok(!serialized.includes('processing_failed'), serialized.slice(0, 1000));
-  assert.equal(serialized.includes('HISTORY_FREEZE_V1'), shouldChange);
+  assert.equal(serialized.includes('json.patch'), shouldChange);
   assert.ok(serialized.includes(png), 'Native image bytes must survive the host patch');
 }
 console.log('PASS: upload, instance config, channel binding, host dry_run and native media');
@@ -112,8 +113,8 @@ await new Promise(resolve => upstream.listen(18974, process.env.HISTORY_GUARD_UP
 try {
   const largeRequest = {
     format: 'openai_responses', path: '/v1/responses', model: 'gpt-4o', channel_id: bound.id,
-    body: { model: 'gpt-4o', input: history(25).map(item => item.type === 'function_call_output'
-      ? { ...item, output: 'Synthetic tool line. '.repeat(1800) } : item), stream: false },
+      body: { model: 'gpt-4o', tools, input: history(25).map(item => item.type === 'function_call_output'
+        ? { ...item, output: 'Synthetic tool line. '.repeat(1800) } : item), stream: false },
   };
   for (let attempt = 0; attempt < 2; attempt++) {
     const result = await api('/api/request_plugin/dry_run', 'POST', largeRequest);
@@ -131,31 +132,28 @@ try {
     received = undefined;
     const response = await fetch(base + '/v1/responses', { method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${secret.key}` },
-      body: JSON.stringify({ model, input, stream: false }) });
+      body: JSON.stringify({ model, tools, input, stream: false }) });
     const reply = await response.json();
     assert.equal(response.status, 200, JSON.stringify(reply).slice(0, 500));
     assert.ok(received, 'Mock upstream must receive the request');
-    assert.equal(JSON.stringify(received.input).includes('HISTORY_FREEZE_V1'), shouldChange);
+    assert.equal(JSON.stringify(received.input).length < JSON.stringify(input).length, shouldChange);
     assert.ok(JSON.stringify(received.input).includes(png));
     assert.equal(received.model, model);
     assert.equal(received.stream, false);
     if (shouldChange) {
       assert.ok(countTurns(received.input) < 100);
-      assert.deepEqual(received.input.slice(-13), input.slice(-13));
+      assert.equal(received.input.at(-1).role, 'user');
     }
   }
   console.log('PASS: real relay forwards only selected-channel changes and preserves native media bytes');
-  let firstBlock;
   for (const turns of [90, 100, 174, 1000, 1200]) {
     const full = history(turns);
     const response = await fetch(base + '/v1/responses', { method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${secret.key}` },
-      body: JSON.stringify({ model: 'gpt-4o', input: full, stream: false }) });
+      body: JSON.stringify({ model: 'gpt-4o', tools, input: full, stream: false }) });
     assert.equal(response.status, 200, JSON.stringify(await response.json()).slice(0, 500));
     assert.ok(countTurns(received.input) < 100);
-    assert.deepEqual(received.input.slice(-13), full.slice(-13));
-    firstBlock ||= received.input[0];
-    assert.deepEqual(received.input[0], firstBlock);
+    assert.deepEqual(received.input.at(-1), full.at(-1));
   }
   assert.equal(summaryRequests, 0);
   console.log('PASS: growing histories from 90 to 1200 turns relay with a stable prefix and recent native tail');

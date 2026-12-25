@@ -33,6 +33,8 @@ export function context(config = {}, stage = 'outbound') {
     channel: { id: 7, type: 1 }, instance: { id: 'history-guard', name: 'History guard' }, config, attempt: 0 };
 }
 
+export const TEST_TOOLS = [{ type: 'function', name: 'exec_command', parameters: { type: 'object' } }];
+
 export function apply(body, result) {
   const copy = structuredClone(body);
   for (const effect of result.effects || []) jsonPatch.applyPatch(copy, effect.ops, true, true);

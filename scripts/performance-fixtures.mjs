@@ -5,7 +5,8 @@ import { countTurns } from '../src/history.mjs';
 
 const text = Array.from({ length: 45000 }, (_, i) =>
   `src/module-${i % 200}.mjs:${i}: const value${i % 100} = await readFile(path, 'utf8'); // preserve existing behavior\n`).join('');
-const body = { model: 'synthetic', input: [{ role: 'user', content: text }] };
+const tools = [{ type: 'function', name: 'exec_command', parameters: { type: 'object' } }];
+const body = { model: 'synthetic', tools, input: [{ role: 'user', content: text }] };
 const cases = [];
 function fixture(name, hook, body) {
   const ctx = context({}, hook);
@@ -17,7 +18,7 @@ function fixture(name, hook, body) {
   console.log(`${name}: ${Math.round(performance.now() - start)}ms in Node`);
 }
 for (const hook of ['outbound', 'egress']) fixture(`large-code-${hook}`, hook, body);
-const longBody = { model: 'synthetic', input: history(1200, { text: text.slice(0, 3800) }) };
+const longBody = { model: 'synthetic', tools, input: history(1200, { text: text.slice(0, 3800) }) };
 fixture('large-code-1200-turn-freeze', 'outbound', longBody);
 fixture('large-code-1200-turn-final-check', 'egress', apply(longBody, cases.at(-1).expected));
 await mkdir('dist', { recursive: true });
