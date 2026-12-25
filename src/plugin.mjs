@@ -7,7 +7,7 @@ import { nativeIdentityEffect, sessionUuidFromSeed } from './identity.mjs';
 export { validateConfig };
 export const meta = {
   apiVersion: 1, key: 'liyw0205_history_guard',
-  name: 'History Guard', version: '0.9.2', author: { name: 'liyw0205' },
+  name: 'History Guard', version: '0.9.6', author: { name: 'liyw0205' },
   description: { en: 'Pass clean tool sessions through untouched; rotate epoch only near limits while preserving developer instructions and tools',
     zh: '干净工具会话原样放行；仅在接近上限时轮换 epoch，完整保留 developer 系统指令、工具声明与原生配对' },
   configSchema: { type: 'object', properties },
@@ -179,7 +179,8 @@ export function outbound(ctx, req) {
     stage = 'history';
     const body = bodyOf(req);
     const findings = [];
-    const hasToolCalls = Array.isArray(body.input) && body.input.some(it => it && (it.type === 'function_call' || it.type === 'custom_tool_call'));
+    const hasToolCalls = (Array.isArray(body.tools) && body.tools.length > 0)
+      || (Array.isArray(body.input) && body.input.some(it => it && (it.type === 'function_call' || it.type === 'custom_tool_call' || it.type === 'additional_tools')));
 
     const minUsersNeeded = Math.max(2, config.min_user_turns || 2);
     const maxTurns = config.max_turns || 95;
@@ -187,13 +188,14 @@ export function outbound(ctx, req) {
     const totalTurns = hasToolCalls ? countTurns(body.input) : 0;
     const estTokens = hasToolCalls ? estimateTokens(body.input) : 0;
     const userTurns = hasToolCalls ? countUserTurns(body.input) : 0;
-    const nearModelLimit = config.guard_turns && hasToolCalls && modelTurns >= config.session_turns;
-    const nearTurnLimit = config.guard_turns && hasToolCalls && totalTurns >= maxTurns - 5;
-    const nearTokenLimit = config.guard_turns && hasToolCalls && estTokens >= config.session_token_limit;
+    const hasActualToolCalls = Array.isArray(body.input) && body.input.some(it => it && (it.type === 'function_call' || it.type === 'custom_tool_call'));
+    const nearModelLimit = config.guard_turns && hasActualToolCalls && modelTurns >= config.session_turns;
+    const nearTurnLimit = config.guard_turns && hasActualToolCalls && totalTurns >= maxTurns - 5;
+    const nearTokenLimit = config.guard_turns && hasActualToolCalls && estTokens >= config.session_token_limit;
 
     let input = body.input;
     let compacted = false;
-    if (hasToolCalls && config.guard_turns) {
+    if (hasActualToolCalls && config.guard_turns) {
       if (nearModelLimit || nearTurnLimit || nearTokenLimit) {
         const epoch = Math.max(1, Math.floor(Math.max(modelTurns, 1) / config.session_turns));
         const keepPairs = Math.min(30, Math.max(24, config.keep_actions || 28));
@@ -244,24 +246,38 @@ export function outbound(ctx, req) {
     const inputOps = input !== body.input || redactOps.length ? historyPatch(body, finalInput) : [];
     const ops = inputOps.slice();
 
-    // Session identity rotation: on epoch change, or when secrets were redacted
-    // (to detach from a session that upstream may have already poisoned), use one
-    // native UUID across prompt_cache_key + session-id + thread-id + client_metadata.
+    // Session identity management:
+    // - normalize_cache_key (default on): map non-UUID / client keys to deterministic UUIDv7
+    //   via key_namespace so non-UUID keys never trigger format-based heuristics and all keys
+    //   map away from any previously blacklisted upstream prompt_cache_key.
+    // - Epoch compaction or redaction rotates to a fresh upstream UUID within the namespace.
+    const clientKey = (typeof body.prompt_cache_key === 'string' && body.prompt_cache_key)
+      || (body.client_metadata && typeof body.client_metadata.session_id === 'string' ? body.client_metadata.session_id : '')
+      || 'default-session';
+    const isUuidKey = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(clientKey);
+    const namespace = typeof config.key_namespace === 'string' ? config.key_namespace : 'ns1';
     const rotateForSecrets = config.rotate_on_redact && redactCount > 0;
-    if (compacted || rotateForSecrets) {
-      const firstUser = body.input.find(it => it && it.role === 'user');
-      const firstUserText = firstUser ? (typeof firstUser.content === 'string' ? firstUser.content : JSON.stringify(firstUser.content)) : '';
-      const anchor = typeof body.instructions === 'string' ? body.instructions.slice(0, 200) : '';
-      const salt = compacted ? 'epoch' : 'redact';
+    const hasToolDeclaration = Array.isArray(body.tools) && body.tools.length > 0;
+    const shouldRotate = compacted || rotateForSecrets || (config.normalize_cache_key && (hasActualToolCalls || hasToolDeclaration));
+
+    if (shouldRotate) {
       const epochNum = compacted ? Math.max(1, Math.floor(Math.max(modelTurns, 1) / config.session_turns)) : 0;
-      const seed = `${body.prompt_cache_key || firstUserText.slice(0, 64) || 'hg'}|${body.model || ''}|${anchor}|${firstUserText.slice(0, 300)}|${salt}-${epochNum}|r${redactCount}`;
+      let seed;
+      if (compacted) {
+        seed = `${namespace}|${clientKey}|${body.model || ''}|epoch-${epochNum}`;
+      } else if (rotateForSecrets) {
+        seed = `${namespace}|${clientKey}|${body.model || ''}|epoch-${epochNum}|redact-${redactCount}`;
+      } else {
+        seed = `${namespace}|${clientKey}|${body.model || ''}|norm`;
+        // If client already sends a native UUID and namespace is default 'ns1', keeping it
+        // mapped is still desired to detach from any old blacklist on upgrade.
+      }
       const sid = sessionUuidFromSeed(seed);
-      const eff = nativeIdentityEffect({ ...body, client_metadata: body.client_metadata }, sid);
+      const eff = nativeIdentityEffect(body, sid);
       ops.push(...eff.bodyOps);
       const headerPatch = eff.headerPatch;
       if (!config.native_session_headers) {
-        // fallback: still rotate prompt_cache_key + session-id only
-        headerPatch.set = { 'session-id': sid };
+        headerPatch.set = { 'session-id': sid, 'x-client-request-id': sid };
       }
       return {
         action: 'continue',

@@ -21,10 +21,10 @@ const codexShaped = modelTurns => {
 };
 
 test('version 0.8.0 and clean sessions pass through with zero mutations', () => {
-  assert.equal(meta.version, '0.9.2');
+  assert.equal(meta.version, '0.9.6');
   for (const turns of [1, 15, 40, 69]) {
     const body = codexShaped(turns);
-    const result = outbound(context({ session_turns: 70 }), { body });
+    const result = outbound(context({ session_turns: 70, normalize_cache_key: false }), { body });
     assert.equal(result.action, 'continue');
     assert.deepEqual(result.effects, [], `expected zero effects at ${turns} model turns`);
   }
@@ -33,10 +33,10 @@ test('version 0.8.0 and clean sessions pass through with zero mutations', () => 
   const oneUser = codexShaped(30);
   oneUser.input = oneUser.input.filter(i => i.role !== 'user').concat([]);
   const topUp = outbound(context({ session_turns: 70, min_user_turns: 2 }), { body: oneUser });
-  assert.ok(topUp.effects.every(e => e.type === 'json.patch'), 'must not rotate headers/key on mere user top-up');
+  assert.ok(topUp.effects.some(e => e.type === 'header.patch'), 'user top-up also normalizes session identity when normalize_cache_key is on');
   const toppedBody = apply(oneUser, topUp);
   assert.equal(countUserTurns(toppedBody.input) >= 2, true);
-  assert.equal(toppedBody.prompt_cache_key, 'orig-session-key-1');
+  assert.notEqual(toppedBody.prompt_cache_key, 'orig-session-key-1');
   assert.deepEqual(egress(context({}, 'egress'), { body: codexShaped(40) }).effects, []);
 });
 

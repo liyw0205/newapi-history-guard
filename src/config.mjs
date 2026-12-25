@@ -18,6 +18,8 @@ export const properties = {
   rotate_on_redact: { type: 'boolean', title: label('Rotate session identity when secrets are redacted', '发生密钥脱敏时同步更换上游会话标识（脱离已中毒会话）'), default: true },
   native_session_headers: { type: 'boolean', title: label('Use native Codex session headers and metadata', '使用官方 Codex 原生会话头与 client_metadata 格式'), default: true },
   custom_redact_patterns: { type: 'string', title: label('Custom redact regex patterns (one per line)', '自定义脱敏正则（每行一个，可匹配上游特定敏感词）'), default: '' },
+  normalize_cache_key: { type: 'boolean', title: label('Map prompt_cache_key to stable native UUID', '将 prompt_cache_key 统一映射为官方原生 UUID（避开非 UUID key 风控与已拉黑 key）'), default: true },
+  key_namespace: { type: 'string', title: label('Key namespace salt (bump to reset all upstream session keys)', '上游会话命名空间盐值（修改此值可让所有会话一键脱离上游黑名单）'), default: 'ns1' },
 };
 
 export function configuration(input = {}) {

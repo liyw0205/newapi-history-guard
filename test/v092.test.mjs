@@ -96,8 +96,8 @@ test('custom_redact_patterns masks upstream-specific trigger words and triggers 
 test('clean sessions without secrets or epoch trigger still pass 100% untouched', () => {
   const body = { model: 'm', tools: TEST_TOOLS, prompt_cache_key: 'orig-key', input: history(30) };
   const snapshot = structuredClone(body);
-  const r = outbound(context(), { body });
+  const r = outbound(context({ normalize_cache_key: false }), { body });
   assert.deepEqual(r.effects, []);
   assert.deepEqual(body, snapshot);
-  assert.equal(meta.version, '0.9.2');
+  assert.equal(meta.version, '0.9.6');
 });

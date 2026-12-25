@@ -8,7 +8,7 @@ const { outbound, egress, meta } = plugin;
 const tools = [{ type: 'function', name: 'exec_command', parameters: { type: 'object' } }];
 
 test('version 0.5.2', () => {
-  assert.equal(meta.version, '0.9.2');
+  assert.equal(meta.version, '0.9.6');
 });
 
 test('long tool history keeps native tool calls and outputs instead of JSON quote blocks', () => {
@@ -43,7 +43,7 @@ test('requests without tools definitions or without tool calls are never modifie
 
   // Tools defined but input has no tool calls: do not inject tool-like activity.
   const textOnly = { model: 'm', tools, input: history(120, { tool: false }) };
-  const textOnlyResult = outbound(context(), { body: textOnly });
+  const textOnlyResult = outbound(context({ normalize_cache_key: false }), { body: textOnly });
   assert.deepEqual(textOnlyResult.effects, []);
 });
 

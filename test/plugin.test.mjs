@@ -12,12 +12,12 @@ const legacy = { guard_tokens: true, context_limit: 1, reserve_tokens: 300000,
 
 test('only turn settings and outbound/egress hooks remain; legacy settings are inert', () => {
   assert.equal(meta.key, 'liyw0205_history_guard');
-  assert.equal(meta.version, '0.9.2');
+  assert.equal(meta.version, '0.9.6');
   assert.equal(plugin.ingress, undefined);
   assert.deepEqual(Object.keys(meta.configSchema.properties),
     ['enabled', 'guard_turns', 'max_turns', 'window_actions', 'keep_actions',
       'supplement_user_turns', 'min_user_turns', 'session_turns', 'session_token_limit', 'max_input_tokens',
-      'redact_secrets', 'rotate_on_redact', 'native_session_headers', 'custom_redact_patterns']);
+      'redact_secrets', 'rotate_on_redact', 'native_session_headers', 'custom_redact_patterns', 'normalize_cache_key', 'key_namespace']);
   assert.equal(configuration({}).supplement_user_turns, true);
   assert.equal(configuration({}).min_user_turns, 2);
   validateConfig({});
@@ -48,7 +48,7 @@ const withTools = (body, extra = {}) => ({ ...body, tools: TEST_TOOLS, ...extra 
 
 test('clean tool sessions below threshold pass through untouched regardless of token limits', () => {
   const body = withTools({ input: history(30), max_output_tokens: 16000, instructions: 'Keep working' });
-  const snapshot = structuredClone(body), result = outbound(context(), { body });
+  const snapshot = structuredClone(body), result = outbound(context({ normalize_cache_key: false }), { body });
   assert.deepEqual(result.effects, []);
   assert.deepEqual(body, snapshot);
   assert.equal(egress(context({}, 'egress'), { body }).action, 'continue');
@@ -82,7 +82,7 @@ test('egress rejects bodies that somehow remain above 98 model turns', () => {
 test('pure chat (no model tool calls) without epoch trigger passes untouched', () => {
   const input = Array.from({ length: 40 }, (_, i) => ({ role: 'user', content: `message ${i}` }));
   const body = withTools({ input });
-  assert.equal(outbound(context(), { body }).effects.length, 0);
+  assert.equal(outbound(context({ normalize_cache_key: false }), { body }).effects.length, 0);
 });
 
 test('processing errors expose only the stage and error class', () => {

@@ -59,6 +59,15 @@ Codex / Responses 客户端
    - 只发送官方原生的 5 个会话头：`session-id`、`thread-id`、`x-client-request-id`、`x-codex-window-id`、`x-codex-turn-metadata`，并移除旧版本曾写入的非标准变体头（`Session_id`、`X-Session-Id`、`session_id` 等）；
    - 同步更新 body 内 `client_metadata` 的 `session_id`、`thread_id`、`x-codex-window-id` 及 `x-codex-turn-metadata` JSON 内部字段，保持与官方请求体一致。
 
+### 自动脱离上游「会话中毒」黑名单（v0.9.6）
+
+部分上游一旦检测到敏感内容，会按客户端的 `prompt_cache_key` 拉黑整个会话——后续即使发送干净内容也持续返回 400「后续请求已自动中止」，直到换 key。而客户端（如 DSH / Codex）每次请求都会发送同一个 `prompt_cache_key`（非 UUID 字符串），且携带非官方格式的会话头。
+
+v0.9.6 默认开启 `normalize_cache_key`：
+- 将所有带 `tools` 的工具会话的 `prompt_cache_key` 通过确定性哈希映射为符合官方 Codex 格式的 UUIDv7，同时把 `session-id`、`thread-id`、`x-client-request-id`、`x-codex-window-id` 与 `client_metadata` 同步为该 UUID，并清理非标准头变体。
+- 映射是确定的（同一客户端 key + 同一 `key_namespace` 永远映射到同一个 UUID），不损失缓存复用，却能自动脱离任何已被上游拉黑的旧 key。
+- **一键集体解封**：如果以后当前映射后的 key 再次被上游拉黑，只需在插件实例配置里把 `key_namespace`（默认 `ns1`）改成 `ns2` 并保存，所有会话的映射 key 立即全部刷新为新 UUID，无需重开本地会话。
+
 ## 安装与升级
 
 1. 从 [Releases](https://github.com/liyw0205/newapi-history-guard/releases) 下载 `plugin.js`，或使用仓库的 `dist/plugin.js`。
