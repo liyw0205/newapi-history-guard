@@ -48,6 +48,17 @@ Codex / Responses 客户端
 
 **减少原生轮数不等于减少 token。** 插件不处理 30 万 token 上限，也不触发客户端 `/compact`。长任务的 token 压缩交给客户端自身的自动压缩。插件只改写当前转发请求，不修改 Codex 本地历史；每次仍需接收完整请求，长历史仍有解析和改写开销。
 
+## 密钥脱敏与原生会话指纹（v0.9.2 起）
+
+针对部分中转上游「按会话检测疑似真实密钥，命中后同一会话后续请求全部 400 中止」以及「检测剥离会话标识 / 第三方非官方调用封禁」的风控：
+
+1. **出站密钥脱敏（`redact_secrets` 默认开启）**：在发往上游前把高置信度密钥格式（`sk-` 长 key、`ghp_`/`github_pat_`、`AKIA`/`ASIA`、JWT、私钥块、Bearer token、`password`/`api_key`/`token` 等赋值）替换为短占位符（如 `[REDACTED_API_KEY]`）。示例占位值（`sk-xxx`、`changeme` 等）不替换；JSON 工具参数替换后仍是合法 JSON。也可在 `custom_redact_patterns` 每行填一个正则匹配上游特定敏感词。
+2. **脱敏自动换会话（`rotate_on_redact` 默认开启）**：只要本次请求发生了脱敏，就同步轮换一套新的上游会话标识，使即使已被上游标记“中毒”的旧会话也能在下一轮自动恢复，无需手动重开会话。
+3. **官方 Codex 原生会话指纹（`native_session_headers` 默认开启）**：
+   - 使用 UUIDv7 格式会话 ID（与官方 Codex 一致），`prompt_cache_key` 直接等于会话 UUID（不再使用自定义前缀字符串）；
+   - 只发送官方原生的 5 个会话头：`session-id`、`thread-id`、`x-client-request-id`、`x-codex-window-id`、`x-codex-turn-metadata`，并移除旧版本曾写入的非标准变体头（`Session_id`、`X-Session-Id`、`session_id` 等）；
+   - 同步更新 body 内 `client_metadata` 的 `session_id`、`thread_id`、`x-codex-window-id` 及 `x-codex-turn-metadata` JSON 内部字段，保持与官方请求体一致。
+
 ## 安装与升级
 
 1. 从 [Releases](https://github.com/liyw0205/newapi-history-guard/releases) 下载 `plugin.js`，或使用仓库的 `dist/plugin.js`。

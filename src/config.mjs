@@ -14,11 +14,26 @@ export const properties = {
   session_turns: integer('Rotate upstream session every N model turns', '每满多少模型轮换上游会话标识', 82, 20, 95),
   session_token_limit: integer('Rotate upstream session at input token estimate', '估算输入达到多少 tokens 换上游会话标识', 190000, 40000, 240000),
   max_input_tokens: integer('Maximum estimated input tokens per upstream request', '单次请求允许的最大估算输入 tokens', 220000, 50000, 240000),
+  redact_secrets: { type: 'boolean', title: label('Redact real-looking secret keys before upstream', '发往上游前自动脱敏真实密钥格式'), default: true },
+  rotate_on_redact: { type: 'boolean', title: label('Rotate session identity when secrets are redacted', '发生密钥脱敏时同步更换上游会话标识（脱离已中毒会话）'), default: true },
+  native_session_headers: { type: 'boolean', title: label('Use native Codex session headers and metadata', '使用官方 Codex 原生会话头与 client_metadata 格式'), default: true },
+  custom_redact_patterns: { type: 'string', title: label('Custom redact regex patterns (one per line)', '自定义脱敏正则（每行一个，可匹配上游特定敏感词）'), default: '' },
 };
 
 export function configuration(input = {}) {
   return Object.fromEntries(Object.entries(properties).map(([key, field]) =>
     [key, input[key] === undefined ? field.default : input[key]]));
+}
+
+export function parseCustomPatterns(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  const out = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const s = line.trim();
+    if (!s || s.startsWith('#')) continue;
+    try { new RegExp(s, 'g'); out.push({ pattern: s }); } catch { /* ignore invalid regex */ }
+  }
+  return out;
 }
 
 export function validateConfig(input) {
@@ -29,6 +44,7 @@ export function validateConfig(input) {
       throw new Error(`Invalid ${key}`);
     }
     if (field.type === 'boolean' && typeof value !== 'boolean') throw new Error(`Invalid ${key}`);
+    if (field.type === 'string' && typeof value !== 'string') throw new Error(`Invalid ${key}`);
   }
   if (c.window_actions + c.keep_actions >= c.max_turns) {
     throw new Error('window_actions + keep_actions must be below max_turns');

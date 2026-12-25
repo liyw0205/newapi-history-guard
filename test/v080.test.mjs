@@ -21,7 +21,7 @@ const codexShaped = modelTurns => {
 };
 
 test('version 0.8.0 and clean sessions pass through with zero mutations', () => {
-  assert.equal(meta.version, '0.9.1');
+  assert.equal(meta.version, '0.9.2');
   for (const turns of [1, 15, 40, 69]) {
     const body = codexShaped(turns);
     const result = outbound(context({ session_turns: 70 }), { body });
@@ -65,10 +65,12 @@ test('near-limit compaction preserves developer instructions, additional_tools, 
     const hp = result.effects.find(e => e.type === 'header.patch');
     assert.ok(hp);
     const sid = hp.set['session-id'];
-    assert.match(sid, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
-    for (const k of ['Session_id', 'session_id', 'X-Session-Id', 'Session-Id']) {
+    assert.match(sid, /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    for (const k of ['thread-id', 'x-client-request-id']) {
       assert.equal(hp.set[k], sid, `${k} must match session-id`);
     }
+    assert.equal(hp.set['x-codex-window-id'], `${sid}:0`);
+    assert.ok(hp.remove.includes('Session_id') && hp.remove.includes('X-Session-Id'));
     assert.notEqual(out.prompt_cache_key, 'orig-session-key-1');
   }
 });

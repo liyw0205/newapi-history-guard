@@ -1,11 +1,13 @@
 import { properties, configuration, validateConfig } from './config.mjs';
 import { countTurns, countModelTurns, countUserTurns, estimateTokens, closedSegments, supplementUserTurns } from './history.mjs';
 import { historyPatch } from './patch.mjs';
+import { redactRequestSecrets } from './redact.mjs';
+import { nativeIdentityEffect, sessionUuidFromSeed } from './identity.mjs';
 
 export { validateConfig };
 export const meta = {
   apiVersion: 1, key: 'liyw0205_history_guard',
-  name: 'History Guard', version: '0.9.1', author: { name: 'liyw0205' },
+  name: 'History Guard', version: '0.9.2', author: { name: 'liyw0205' },
   description: { en: 'Pass clean tool sessions through untouched; rotate epoch only near limits while preserving developer instructions and tools',
     zh: '干净工具会话原样放行；仅在接近上限时轮换 epoch，完整保留 developer 系统指令、工具声明与原生配对' },
   configSchema: { type: 'object', properties },
@@ -148,6 +150,26 @@ function compactPreservingInstructions(items, maxPairs, minUserTurns) {
   return withUsers;
 }
 
+function parseCustomList(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  const out = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const s = line.trim();
+    if (!s || s.startsWith('#')) continue;
+    try { new RegExp(s, 'g'); out.push({ pattern: s }); } catch {}
+  }
+  return out;
+}
+
+// Official native session identity (headers + prompt_cache_key + client_metadata)
+// aligned to a single 36-char UUID, plus explicit removal of nonstandard header
+// variants emitted by older plugin versions.
+function buildOfficialIdentityOps(body, sid, useNative) {
+  if (!useNative) return { ops: [], headers: null };
+  const eff = nativeIdentityEffect(body, sid);
+  return { ops: eff.bodyOps, headers: eff.headerPatch };
+}
+
 export function outbound(ctx, req) {
   const config = configuration(ctx.config);
   if (!eligible(ctx, req, config)) return pass();
@@ -155,72 +177,113 @@ export function outbound(ctx, req) {
   try {
     validateConfig(config);
     stage = 'history';
-    const body = bodyOf(req), findings = [];
-    const hasToolCalls = body.input.some(it => it && (it.type === 'function_call' || it.type === 'custom_tool_call'));
-    if (!hasToolCalls) return pass();
-    const modelTurns = countModelTurns(body.input);
-    const totalTurns = countTurns(body.input);
-    const estTokens = estimateTokens(body.input);
+    const body = bodyOf(req);
+    const findings = [];
+    const hasToolCalls = Array.isArray(body.input) && body.input.some(it => it && (it.type === 'function_call' || it.type === 'custom_tool_call'));
 
-    const userTurns = countUserTurns(body.input);
     const minUsersNeeded = Math.max(2, config.min_user_turns || 2);
-    // Clean sessions well below limits AND already having enough user turns
-    // pass through 100% untouched (native prompt_cache_key, headers, history).
-    const nearModelLimit = modelTurns >= config.session_turns;
-    const nearTurnLimit = totalTurns >= config.max_turns - 5;
-    const nearTokenLimit = estTokens >= config.session_token_limit;
-    if (!nearModelLimit && !nearTurnLimit && !nearTokenLimit) {
-      if (userTurns >= minUsersNeeded || !config.supplement_user_turns) return pass();
-      // Only top up user turns in place: keep original prompt_cache_key and
-      // headers so the upstream session identity does not churn.
-      const topped = supplementUserTurns(body.input, minUsersNeeded, config.max_turns, true);
-      if (topped === body.input) return pass();
+    const maxTurns = config.max_turns || 95;
+    const modelTurns = hasToolCalls ? countModelTurns(body.input) : 0;
+    const totalTurns = hasToolCalls ? countTurns(body.input) : 0;
+    const estTokens = hasToolCalls ? estimateTokens(body.input) : 0;
+    const userTurns = hasToolCalls ? countUserTurns(body.input) : 0;
+    const nearModelLimit = config.guard_turns && hasToolCalls && modelTurns >= config.session_turns;
+    const nearTurnLimit = config.guard_turns && hasToolCalls && totalTurns >= maxTurns - 5;
+    const nearTokenLimit = config.guard_turns && hasToolCalls && estTokens >= config.session_token_limit;
+
+    let input = body.input;
+    let compacted = false;
+    if (hasToolCalls && config.guard_turns) {
+      if (nearModelLimit || nearTurnLimit || nearTokenLimit) {
+        const epoch = Math.max(1, Math.floor(Math.max(modelTurns, 1) / config.session_turns));
+        const keepPairs = Math.min(30, Math.max(24, config.keep_actions || 28));
+        const minUsers = Math.min(3, Math.max(2, minUsersNeeded));
+        input = compactPreservingInstructions(body.input, keepPairs, minUsers);
+        compacted = true;
+        findings.push(finding('history.epoch', epoch), finding('history.model_turns_before', modelTurns),
+          finding('history.pairs_kept', keepPairs));
+      } else if (userTurns < minUsersNeeded && config.supplement_user_turns) {
+        const topped = supplementUserTurns(input, minUsersNeeded, maxTurns, true);
+        if (topped !== input) input = topped;
+      }
+    }
+
+    // Secret redaction: run on the (possibly compacted) outgoing input so any key
+    // in retained history or current tool output is masked before upstream scan.
+    stage = 'redact';
+    let redactCount = 0;
+    const redactOps = [];
+    if (config.redact_secrets) {
+      const r = redactRequestSecrets({ ...body, input }, parseCustomList(config.custom_redact_patterns));
+      if (r.ops.length) {
+        // Merge redaction ops with body patch by applying redaction onto a shallow
+        // clone of input when compacting, so we emit a single consistent patch.
+        redactOps.push(...r.ops);
+        redactCount = r.count;
+        findings.push(finding('history.secrets_redacted', redactCount));
+      }
+    }
+
+    // Combine input changes + redaction ops.
+    // Apply redactOps to a shallow copy of the new input via string replacement
+    // is fragile for nested content; instead build a patched clone only when
+    // redactOps exist, otherwise emit raw compacted input diff.
+    let finalInput = input;
+    if (redactOps.length) {
+      finalInput = structuredCloneDeep(input);
+      for (const op of redactOps) {
+        // op.path is /input/<i>/<field>/...
+        const parts = op.path.split('/').slice(1).map(p => p.replace(/~1/g, '/').replace(/~0/g, '~'));
+        const rel = parts.slice(1); // drop leading 'input'
+        let cur = finalInput;
+        for (let i = 0; i < rel.length - 1; i++) cur = cur[rel[i]];
+        cur[rel[rel.length - 1]] = op.value;
+      }
+    }
+
+    const inputOps = input !== body.input || redactOps.length ? historyPatch(body, finalInput) : [];
+    const ops = inputOps.slice();
+
+    // Session identity rotation: on epoch change, or when secrets were redacted
+    // (to detach from a session that upstream may have already poisoned), use one
+    // native UUID across prompt_cache_key + session-id + thread-id + client_metadata.
+    const rotateForSecrets = config.rotate_on_redact && redactCount > 0;
+    if (compacted || rotateForSecrets) {
+      const firstUser = body.input.find(it => it && it.role === 'user');
+      const firstUserText = firstUser ? (typeof firstUser.content === 'string' ? firstUser.content : JSON.stringify(firstUser.content)) : '';
+      const anchor = typeof body.instructions === 'string' ? body.instructions.slice(0, 200) : '';
+      const salt = compacted ? 'epoch' : 'redact';
+      const epochNum = compacted ? Math.max(1, Math.floor(Math.max(modelTurns, 1) / config.session_turns)) : 0;
+      const seed = `${body.prompt_cache_key || firstUserText.slice(0, 64) || 'hg'}|${body.model || ''}|${anchor}|${firstUserText.slice(0, 300)}|${salt}-${epochNum}|r${redactCount}`;
+      const sid = sessionUuidFromSeed(seed);
+      const eff = nativeIdentityEffect({ ...body, client_metadata: body.client_metadata }, sid);
+      ops.push(...eff.bodyOps);
+      const headerPatch = eff.headerPatch;
+      if (!config.native_session_headers) {
+        // fallback: still rotate prompt_cache_key + session-id only
+        headerPatch.set = { 'session-id': sid };
+      }
       return {
         action: 'continue',
-        effects: [{ type: 'json.patch', ops: historyPatch(body, topped) }],
-        findings: [finding('history.user_turns_added', minUsersNeeded - userTurns)],
+        effects: [{ type: 'json.patch', ops }, headerPatch],
+        findings,
       };
     }
 
-    const epoch = Math.max(1, Math.floor(Math.max(modelTurns, 1) / config.session_turns));
-    // Keep 24~28 complete tool pairs so assistant turns stay well inside 15~100.
-    const keepPairs = Math.min(30, Math.max(24, config.keep_actions || 28));
-    const minUsers = Math.min(3, Math.max(2, config.min_user_turns || 2));
-    const input = compactPreservingInstructions(body.input, keepPairs, minUsers);
-
-    // Epoch identity must be stable within an epoch (never churn key per turn).
-    const anchor = body.instructions
-      ? (typeof body.instructions === 'string' ? body.instructions.slice(0, 200) : JSON.stringify(body.instructions).slice(0, 200))
-      : (() => {
-          const dev = body.input.find(isInstruction);
-          const txt = dev ? (typeof dev.content === 'string' ? dev.content : JSON.stringify(dev.content)) : '';
-          return String(txt).slice(0, 200);
-        })();
-    const firstUser = body.input.find(it => it && it.role === 'user');
-    const firstUserText = firstUser ? (typeof firstUser.content === 'string' ? firstUser.content : JSON.stringify(firstUser.content)) : '';
-    const seed = `${body.prompt_cache_key || ''}|${body.model || ''}|${anchor}|${firstUserText.slice(0, 300)}|epoch-${epoch}`;
-    const sid = uuidFromSeed(seed);
-    const ck = `hg80-e${epoch}-${sid.replace(/-/g, '').slice(0, 20)}`;
-
-    const ops = input !== body.input ? historyPatch(body, input) : [];
-    const op = body.prompt_cache_key !== undefined ? 'replace' : 'add';
-    ops.push({ op, path: '/prompt_cache_key', value: ck });
-
-    const effects = [{ type: 'json.patch', ops }];
-    effects.push({ type: 'header.patch', set: {
-      'session-id': sid, 'Session_id': sid, 'Session-Id': sid, 'session_id': sid,
-      'X-Session-Id': sid, 'x-session-id': sid,
-      'thread-id': sid, 'Thread_id': sid, 'X-Conversation-ID': sid,
-      'x-client-request-id': sid,
-      'x-codex-turn-metadata': JSON.stringify({ session_id: sid, thread_id: sid, window_id: `${sid}:0` }),
-    }, remove: [] });
-    findings.push(finding('history.epoch', epoch), finding('history.model_turns_before', modelTurns),
-      finding('history.pairs_kept', keepPairs));
-    return { action: 'continue', effects, findings };
+    if (ops.length) {
+      return { action: 'continue', effects: [{ type: 'json.patch', ops }], findings };
+    }
+    return pass();
   } catch (e) {
     const name = typeof e?.name === 'string' && /^[A-Za-z][A-Za-z0-9]*Error$/.test(e.name) ? e.name : 'Error';
     return reject('history.processing_failed', `History Guard failed during ${stage} (${name})`);
   }
+}
+
+function structuredCloneDeep(value) {
+  // JSON serialization is safe here: input items are plain JSON.
+  // Never serialize media refs separately because historyPatch rebuilds them via copy ops.
+  return JSON.parse(JSON.stringify(value));
 }
 
 export function egress(ctx, req) {
