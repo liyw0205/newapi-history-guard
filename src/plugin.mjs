@@ -5,7 +5,7 @@ import { historyPatch } from './patch.mjs';
 export { validateConfig };
 export const meta = {
   apiVersion: 1, key: 'liyw0205_history_guard',
-  name: 'History Guard', version: '0.9.0', author: { name: 'liyw0205' },
+  name: 'History Guard', version: '0.9.1', author: { name: 'liyw0205' },
   description: { en: 'Pass clean tool sessions through untouched; rotate epoch only near limits while preserving developer instructions and tools',
     zh: '干净工具会话原样放行；仅在接近上限时轮换 epoch，完整保留 developer 系统指令、工具声明与原生配对' },
   configSchema: { type: 'object', properties },
@@ -127,11 +127,15 @@ function compactPreservingInstructions(items, maxPairs, minUserTurns) {
 
   // Keep the last 2 genuine user messages (excluding synthetic continuation
   // markers from earlier compactions if desired, but native user text is best).
+  // Keep the first real user task message at the head of the conversation and
+  // one recent user message near the tail (mirrors a natural Codex session:
+  // task description -> recent tool loop -> latest instruction).
   const userIndices = [];
   for (let i = 0; i < rest.length; i++) {
     const it = rest[i];
     if (it && (!it.type || it.type === 'message') && it.role === 'user') userIndices.push(i);
   }
+  if (userIndices.length) keepSet.add(userIndices[0]);
   for (const i of userIndices.slice(-2)) keepSet.add(i);
 
   const selected = rest.filter((_, i) => keepSet.has(i)).map(it => {

@@ -12,7 +12,7 @@ const legacy = { guard_tokens: true, context_limit: 1, reserve_tokens: 300000,
 
 test('only turn settings and outbound/egress hooks remain; legacy settings are inert', () => {
   assert.equal(meta.key, 'liyw0205_history_guard');
-  assert.equal(meta.version, '0.9.0');
+  assert.equal(meta.version, '0.9.1');
   assert.equal(plugin.ingress, undefined);
   assert.deepEqual(Object.keys(meta.configSchema.properties),
     ['enabled', 'guard_turns', 'max_turns', 'window_actions', 'keep_actions',
