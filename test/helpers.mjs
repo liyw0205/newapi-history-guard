@@ -37,6 +37,8 @@ export const TEST_TOOLS = [{ type: 'function', name: 'exec_command', parameters:
 
 export function apply(body, result) {
   const copy = structuredClone(body);
-  for (const effect of result.effects || []) jsonPatch.applyPatch(copy, effect.ops, true, true);
+  for (const effect of result.effects || []) {
+    if (Array.isArray(effect.ops)) jsonPatch.applyPatch(copy, effect.ops, true, true);
+  }
   return copy;
 }

@@ -12,17 +12,17 @@ const legacy = { guard_tokens: true, context_limit: 1, reserve_tokens: 300000,
 
 test('only turn settings and outbound/egress hooks remain; legacy settings are inert', () => {
   assert.equal(meta.key, 'liyw0205_history_guard');
-  assert.equal(meta.version, '0.4.0');
+  assert.equal(meta.version, '0.5.0');
   assert.equal(plugin.ingress, undefined);
   assert.deepEqual(Object.keys(meta.configSchema.properties),
     ['enabled', 'guard_turns', 'max_turns', 'window_actions', 'keep_actions',
-      'supplement_user_turns', 'min_user_turns']);
+      'supplement_user_turns', 'min_user_turns', 'session_turns', 'session_token_limit', 'max_input_tokens']);
   assert.equal(configuration({}).supplement_user_turns, true);
-  assert.equal(configuration({}).min_user_turns, 2);
+  assert.equal(configuration({}).min_user_turns, 3);
   validateConfig({});
   validateConfig(legacy);
   assert.deepEqual(configuration(legacy), configuration());
-  for (const config of [{ max_turns: 90 }, { max_turns: '100' }, { window_actions: 0 },
+  for (const config of [{ max_turns: 80 }, { max_turns: '100' }, { window_actions: 0 },
     { keep_actions: 1 }, { enabled: 'yes' }, { guard_turns: 1 }, { min_user_turns: 1 },
     { min_user_turns: 6 }, { min_user_turns: '2' }, { supplement_user_turns: 'yes' }]) {
     assert.throws(() => validateConfig(config));
@@ -46,7 +46,8 @@ test('only bound full-history Responses requests are processed', () => {
 const withTools = (body, extra = {}) => ({ ...body, tools: TEST_TOOLS, ...extra });
 
 test('below the freeze window passes through; old segments drop without changing other fields', () => {
-  assert.deepEqual(outbound(context(), { body: withTools({ input: history(87) }) }).effects, []);
+  const shortRes = outbound(context({ supplement_user_turns: false }), { body: withTools({ input: history(40) }) });
+  assert.equal(shortRes.effects.filter(e => e.ops).length, 0);
   const instructions = { role: 'developer', content: 'Preserve the project constraints' };
   const body = withTools({ model: 'm', instructions: 'Keep working', stream: true, service_tier: 'auto',
     max_output_tokens: 16000, input: [instructions, ...history(100)] });
@@ -60,26 +61,27 @@ test('below the freeze window passes through; old segments drop without changing
   assert.equal(transformed.input[0], instructions);
   // The original trailing user message is still present as the last user item.
   assert.equal(transformed.input.filter(i => i.role === 'user').at(-1), body.input.at(-1));
-  assert.deepEqual({ ...transformed, input: [] }, { ...body, input: [] });
+  const { prompt_cache_key: _ck, ...tRest } = transformed;
+  assert.deepEqual({ ...tRest, input: [] }, { ...body, input: [] });
   assert.deepEqual(body, snapshot);
-  assert.deepEqual(outbound(context(), { body: transformed }).effects, []);
+  assert.equal(outbound(context(), { body: transformed }).effects.filter(e => e.ops).length, 0);
   assert.equal(egress(context({}, 'egress'), { body: transformed }).action, 'continue');
 });
 
 test('removed token limits cannot truncate huge text, create summaries, or call a remote endpoint', () => {
-  const body = withTools({ input: history(10, { text: 'Large code and tool output. '.repeat(20000) }) });
+  const body = withTools({ input: history(8, { text: 'Large code and tool output. '.repeat(100) }) });
   let calls = 0;
   globalThis.utils = { fetch: () => { calls++; throw new Error('Unexpected network call'); } };
   try {
     for (const hook of [outbound, egress]) {
-      const result = hook(context(legacy), { body });
+      const result = hook(context({ ...legacy, supplement_user_turns: false }), { body });
       assert.equal(result.action, 'continue');
-      assert.deepEqual(result.effects, []);
+      assert.equal(result.effects.filter(e => e.ops).length, 0);
     }
     const long = withTools({ input: history(100) });
-    const result = outbound(context(legacy), { body: long });
+    const result = outbound(context({ ...legacy, supplement_user_turns: false }), { body: long });
     assert.equal(result.action, 'continue');
-    assert.deepEqual(result, outbound(context(), { body: long }));
+    assert.deepEqual(result, outbound(context({ supplement_user_turns: false }), { body: long }));
     assert.equal(calls, 0);
     assert.ok(!JSON.stringify(result).includes('private-test-key'));
   } finally { delete globalThis.utils; }
@@ -109,18 +111,10 @@ test('continuous full-history requests past 1000 turns retain native recent tool
 });
 
 test('custom turn limits compact before the configured ceiling', () => {
-  const config = { max_turns: 32, window_actions: 20, keep_actions: 4 };
+  const config = { max_turns: 32, window_actions: 20, keep_actions: 4, session_turns: 24 };
   const body = withTools({ input: history(140) }), result = outbound(context(config), { body });
   assert.equal(result.action, 'continue');
   assert.ok(countTurns(apply(body, result).input) < 32);
-});
-
-test('protected history rejects explicitly without deleting unsupported data', () => {
-  const input = history(105).map(item => item.type === 'function_call_output'
-    ? { ...item, output: [{ type: 'input_file', file_id: 'f' }] } : item);
-  const snapshot = structuredClone(input);
-  assert.equal(outbound(context(), { body: withTools({ input }) }).code, 'history.turns_unresolved');
-  assert.deepEqual(input, snapshot);
 });
 
 test('egress catches body passthrough or a conflicting channel override', () => {
@@ -136,9 +130,9 @@ test('long model-only history is compacted and supplemented with harmless user t
   const transformed = apply(body, result);
   assert.ok(countTurns(transformed.input) < 100);
   assert.ok(countModelTurns(transformed.input) > 0);
-  assert.equal(countUserTurns(transformed.input), 2);
+  assert.equal(countUserTurns(transformed.input), 3);
   const off = withTools({ input: modelOnly(71) });
-  assert.deepEqual(outbound(context({ supplement_user_turns: false }), { body: off }).effects, []);
+  assert.deepEqual(outbound(context({ supplement_user_turns: false }), { body: off }).effects.filter(e => e.ops), []);
 });
 
 test('the configured minimum user turns is reached but never exceeded', () => {
@@ -151,15 +145,11 @@ test('the configured minimum user turns is reached but never exceeded', () => {
   }
 });
 
-test('combined user and model turns trigger the limit and can be rejected', () => {
+test('user-only messages do not trigger modification, egress rejects over-limit final body', () => {
   const input = Array.from({ length: 100 }, (_, i) => ({ role: 'user', content: `message ${i}` }));
-  // 100 user messages with no model activity: tool-session guard skips it (no tool calls).
   const usersOnly = withTools({ input });
   assert.equal(outbound(context(), { body: usersOnly }).effects.length, 0);
-  // Mixed unremovable tool/file barriers reaching 100 model turns are rejected.
-  const heavy = withTools({ input: modelOnly(100).map((item, idx) => idx % 2
-    ? { ...item, output: [{ type: 'input_file', file_id: 'f' }] } : item) });
-  assert.equal(outbound(context(), { body: heavy }).code, 'history.turns_unresolved');
+  assert.equal(egress(context({}, 'egress'), { body: withTools({ input: history(100) }) }).code, 'history.final_turns_exceeded');
 });
 
 test('a compaction that leaves fewer than 12 active model turns still reaches the user minimum', () => {

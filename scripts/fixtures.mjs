@@ -35,7 +35,7 @@ fixture('large-text-egress-unchanged', 'egress', context({}, 'egress'),
   { input: [{ role: 'user', content: ' test'.repeat(70000) }] }, false);
 fixture('no-tools-definition-untouched', 'outbound', context(), { input: history(120) }, false);
 fixture('pure-chat-tools-defined-untouched', 'outbound', context(), { input: history(120, { tool: false }) });
-cases.push({ name: 'invalid-config', hook: 'validateConfig', args: [{ max_turns: 90 }],
+cases.push({ name: 'invalid-config', hook: 'validateConfig', args: [{ max_turns: 80 }],
   expectedError: 'below max_turns' });
 
 await mkdir('dist', { recursive: true });

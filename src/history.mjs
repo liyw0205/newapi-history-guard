@@ -108,6 +108,47 @@ export function countTurns(items) {
   return countModelTurns(items) + countUserTurns(items);
 }
 
+// Fast character-based input estimate without JSON.stringify on whole bodies.
+// Code and English average ~3.5 chars/token; mixed CJK content is denser, so
+// divide by 3 for a conservative upper-ish estimate.
+export function estimateTokens(items) {
+  let chars = 0;
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    if (typeof item.arguments === 'string') chars += item.arguments.length;
+    if (typeof item.content === 'string') chars += item.content.length;
+    else if (Array.isArray(item.content)) {
+      for (const p of item.content) {
+        if (p && typeof p.text === 'string') chars += p.text.length;
+        else if (p && p.type === 'input_image') chars += 4000;
+      }
+    }
+    if (typeof item.output === 'string') chars += item.output.length;
+    else if (Array.isArray(item.output)) {
+      for (const p of item.output) {
+        if (typeof p === 'string') chars += p.length;
+        else if (p && typeof p.text === 'string') chars += p.text.length;
+      }
+    }
+  }
+  return Math.ceil(chars / 3);
+}
+
+function hash32(str) {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+function pseudoUuid(seed) {
+  const a = hash32(seed).toString(16).padStart(8, '0');
+  const b = hash32(seed + ':b').toString(16).padStart(8, '0');
+  const c = hash32(seed + ':c').toString(16).padStart(8, '0');
+  return `${a}-${b.slice(0, 4)}-4${b.slice(5, 8)}-${['8', '9', 'a', 'b'][parseInt(c[0], 16) % 4]}${c.slice(1, 4)}-${c.slice(4)}${a.slice(0, 4)}`;
+}
 export function stableJSON(value) {
   if (Array.isArray(value)) return `[${value.map(v => stableJSON(v) ?? 'null').join(',')}]`;
   if (isObject(value)) return `{${Object.keys(value).sort()
@@ -278,6 +319,136 @@ export function compactToolHistory(items, config, enabled) {
     next = supplemented;
   }
   return { input: next, removes, inserts };
+}
+
+// Stateless upstream session rotation: group complete tool segments into
+// epochs of at most `session_turns` model turns (or `session_token_limit`
+// estimated input tokens). Each epoch maps to a deterministic prompt_cache_key
+// and Session-Id UUID, so a long conversation never hits the upstream 100-turn
+// or token ceiling while staying inside ONE local Codex session.
+export function planCompaction(items, body, config) {
+  const { segments, tail } = closedSegments(items);
+  const tailWeight = countTurns(tail), tailModel = countModelTurns(tail);
+  const epochSize = config.session_turns;
+  const tokenLimit = config.session_token_limit;
+
+  // Assign each closed segment to an epoch without slicing any tool group.
+  const segEpoch = new Int32Array(segments.length);
+  let epoch = 0, epochModel = 0, epochTokens = 0, epochStartItem = 0, totalModelBefore = 0;
+  const epochs = [{ startItem: 0, endItem: 0, startModel: 0, index: 0, tokens: 0 }];
+  for (let i = 0; i < segments.length; i++) {
+    const s = segments[i];
+    const segTokens = estimateTokens(s.items);
+    if (epochModel > 0 && (epochModel + s.actions > epochSize || epochTokens + segTokens > tokenLimit)) {
+      epochs[epochs.length - 1].endItem = s.start;
+      epochs[epochs.length - 1].tokens = epochTokens;
+      epoch++;
+      epochs.push({ startItem: s.start, endItem: segments.length ? items.length : 0, startModel: totalModelBefore, index: epoch, tokens: 0 });
+      epochModel = 0; epochTokens = 0;
+    }
+    segEpoch[i] = epoch;
+    epochModel += s.actions;
+    epochTokens += segTokens;
+    totalModelBefore += s.actions;
+  }
+  const lastEpoch = epochs[epochs.length - 1];
+  lastEpoch.endItem = items.length - tail.length;
+  lastEpoch.tokens = epochTokens + estimateTokens(tail);
+
+  // Only keep items belonging to the last N epochs such that total combined
+  // turns <= keepActions target (for the oldest epoch overlap) OR fit within
+  // session budget when we cross a rotation boundary.
+  const totalTurns = countTurns(items);
+  const totalTokens = estimateTokens(items);
+  const overTurnWindow = totalTurns >= config.window_actions + config.keep_actions;
+  const overMaxTokens = totalTokens > config.max_input_tokens;
+  const lastEpochTurns = tailWeight + segments.reduce(
+    (n, s, i) => n + (segEpoch[i] === epoch ? s.actions + s.users : 0), 0);
+
+  // Which epoch must we keep in order to stay below max_turns and token cap?
+  // Strategy: keep the current epoch only once total exceeds limits (older
+  // epochs belong to previous upstream sessions). Before the first epoch
+  // boundary, trim oldest closed segments down to keep_actions.
+  let keepFromItem = 0;
+  if (epoch > 0 || overTurnWindow || overMaxTokens) {
+    if (epoch > 0 && lastEpochTurns + countUserTurns(body?.instructions ? [{ role: 'user', content: body.instructions }] : []) < config.max_turns) {
+      // Keeping only the current epoch's native turns is cleanest for upstream
+      // counting (its history belongs to previous prompt_cache_key sessions).
+      keepFromItem = lastEpoch.startItem;
+    }
+    // Ensure we never exceed keepActions target when trimming before first rotation.
+    let remaining = totalTurns;
+    const targetKeep = Math.max(config.keep_actions, lastEpochTurns < config.keep_actions ? lastEpochTurns : config.keep_actions);
+    if (keepFromItem === 0) {
+      for (const s of segments) {
+        if (remaining <= targetKeep) break;
+        if (s.barrier || s.items.some(it => ['system', 'developer'].includes(it?.role))) continue;
+        remaining -= (s.actions + s.users);
+        keepFromItem = s.end;
+      }
+    }
+  }
+
+  // Never drop system/developer instructions even if they precede keepFromItem.
+  const removes = [];
+  for (let i = 0; i < keepFromItem;) {
+    const it = items[i];
+    if (it && ['system', 'developer'].includes(it.role)) { i++; continue; }
+    const start = i;
+    while (i < keepFromItem && !(items[i] && ['system', 'developer'].includes(items[i].role))) i++;
+    removes.push([start, i]);
+  }
+  removes.sort((a, b) => a[0] - b[0]);
+
+  let next = items;
+  if (removes.length) {
+    const drop = new Uint8Array(items.length);
+    for (const [a, b] of removes) for (let i = a; i < b; i++) drop[i] = 1;
+    next = items.filter((_, i) => !drop[i]);
+  }
+  // Hard budget: leave margin below max_turns even for very large tool groups.
+  // Work strictly in original item indices so tool groups never split.
+  const hardCeiling = Math.max(16, Math.floor(config.max_turns * 0.7));
+  if (countTurns(next) >= hardCeiling) {
+    let restTurns = countTurns(next), cutAt = keepFromItem;
+    for (const s of segments) {
+      if (restTurns <= config.keep_actions) break;
+      // Skip ranges already removed.
+      const alreadyRemoved = removes.every(([a, b]) => s.start >= a && s.end <= b);
+      if (alreadyRemoved || s.start < cutAt) continue;
+      if (s.barrier || s.items.some(it => ['system', 'developer'].includes(it?.role))) continue;
+      restTurns -= (s.actions + s.users);
+      cutAt = s.end;
+    }
+    if (cutAt > keepFromItem) {
+      removes.push([keepFromItem, cutAt]);
+      removes.sort((a, b) => a[0] - b[0]);
+      const drop2 = new Uint8Array(items.length);
+      for (const [a, b] of removes) for (let i = a; i < b; i++) drop2[i] = 1;
+      next = items.filter((_, i) => !drop2[i]);
+    }
+  }
+  if (config.supplement_user_turns) {
+    next = supplementUserTurns(next, config.min_user_turns, config.max_turns, true);
+  }
+
+  // Deterministic upstream session identity for the current epoch.
+  const anchor = items.slice(0, 4).map(it => `${it?.role || it?.type || ''}:${(typeof it?.content === 'string' ? it.content.slice(0, 200) : '')}`).join('|');
+  const baseHash = hash32(anchor + '|' + (body?.model || '')).toString(36);
+  const cacheKey = `hg-${baseHash}-e${epoch}-m${lastEpoch.startModel}`;
+  const sessionId = pseudoUuid(cacheKey);
+  // Additional user messages inserted after keepFromItem are new in `next`.
+  const addedMessages = next.filter(it => !items.includes(it));
+  return { input: next, removes, addedMessages, epoch, epochStartModel: lastEpoch.startModel,
+    cacheKey, sessionId, beforeTurns: totalTurns, afterTurns: countTurns(next),
+    beforeTokens: totalTokens, afterTokens: estimateTokens(next), changed: next !== items };
+}
+
+function findSurvBefore(items, removes, originalEnd) {
+  for (let i = Math.min(originalEnd, items.length) - 1; i >= 0; i--) {
+    if (!removes.some(([a, b]) => i >= a && i < b)) return i;
+  }
+  return -1;
 }
 
 // Upstreams that need a minimum number of user messages see long agent

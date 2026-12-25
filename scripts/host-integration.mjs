@@ -58,7 +58,7 @@ const instance = { id: 'history-guard-test', name: 'History guard test', plugin:
   enabled: true, global: false, groups: [], models: [], config: legacyConfig };
 await api('/api/request_plugin/instances', 'PUT', { instances: [instance] });
 await api('/api/plugin/task', 'POST', { source, enabled: true });
-await api('/api/plugin/task/liyw0205_history_guard/activate', 'POST', { version: '0.4.0' });
+await api('/api/plugin/task/liyw0205_history_guard/activate', 'POST', { version: '0.5.0' });
 
 async function channel(name, model, bound) {
   await api('/api/channel/', 'POST', { mode: 'single', channel: {

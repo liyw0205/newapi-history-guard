@@ -1,13 +1,13 @@
 import { properties, configuration, validateConfig } from './config.mjs';
-import { compactToolHistory, countTurns, countModelTurns, countUserTurns } from './history.mjs';
-import { editPatch } from './patch.mjs';
+import { planCompaction, countTurns, countModelTurns, countUserTurns, estimateTokens } from './history.mjs';
+import { historyPatch } from './patch.mjs';
 
 export { validateConfig };
 export const meta = {
   apiVersion: 1, key: 'liyw0205_history_guard',
-  name: 'History Guard', version: '0.4.0', author: { name: 'liyw0205' },
-  description: { en: 'Compact old Responses tool turns and supplement user turns on selected channels',
-    zh: '按渠道裁剪 Responses 旧工具轮次并按需补充用户轮次，保留原生工具结构' },
+  name: 'History Guard', version: '0.5.0', author: { name: 'liyw0205' },
+  description: { en: 'Keep one local Codex session alive by rotating upstream session keys and trimming old turns',
+    zh: '在单一本地 Codex 会话内通过轮换上游会话标识与裁剪旧轮次突破 100 轮和 250K 输入限制' },
   configSchema: { type: 'object', properties },
 };
 
@@ -37,6 +37,12 @@ function unresolved(findings, input, turns) {
       finding('history.user_turns', countUserTurns(input))]);
 }
 
+function sessionKeyOps(body, cacheKey) {
+  if (body.prompt_cache_key === cacheKey) return [];
+  const op = body.prompt_cache_key !== undefined ? 'replace' : 'add';
+  return [{ op, path: '/prompt_cache_key', value: cacheKey }];
+}
+
 export function outbound(ctx, req) {
   const config = configuration(ctx.config);
   if (!eligible(ctx, req, config)) return pass();
@@ -46,21 +52,25 @@ export function outbound(ctx, req) {
     const body = req.body, findings = [];
     if (!isToolSession(req)) return pass();
     stage = 'turn compaction';
-    const before = countTurns(body.input);
-    const result = compactToolHistory(body.input, config, true);
+    const result = planCompaction(body.input, body, config);
     const input = result.input;
-    const turns = countTurns(input);
-    const removedCount = result.removes.reduce((n, [a, b]) => n + (b - a), 0);
-    const addedCount = result.inserts.reduce((n, ins) => n + ins.messages.length, 0);
-    if (input !== body.input) findings.push(finding('history.turns_removed', countTurns(body.input) - turns));
-    if (addedCount) findings.push(finding('history.user_turns_added', addedCount));
+    const turns = result.afterTurns;
+    if (result.removes.length) findings.push(finding('history.turns_removed', result.beforeTurns - countTurns(input)));
+    if (result.addedMessages.length) findings.push(finding('history.user_turns_added', result.addedMessages.length));
+    if (result.epoch > 0) findings.push(finding('history.upstream_session_epoch', result.epoch));
     if (turns >= config.max_turns) return unresolved(findings, input, turns);
     stage = 'patch generation';
-    const ops = removedCount || addedCount ? editPatch(body, input, result.removes, result.inserts) : [];
+    const ops = result.changed ? [...historyPatch(body, input), ...sessionKeyOps(body, result.cacheKey)] : [];
     if (ops.length > 512) return reject('history.processing_failed',
       'History Guard: patch exceeds the 512-op host limit for this history shape',
       [finding('history.patch_ops', ops.length)]);
-    return { action: 'continue', effects: ops.length ? [{ type: 'json.patch', ops }] : [], findings };
+    const effects = ops.length ? [{ type: 'json.patch', ops }] : [];
+    // Rotate upstream session headers as well as prompt_cache_key. Keep
+    // Originator/User-Agent intact so upstream still sees a real Codex client.
+    effects.push({ type: 'header.patch',
+      set: { 'Session-Id': result.sessionId, 'Session_id': result.sessionId },
+      remove: ['Thread-Id', 'Thread_id'] });
+    return { action: 'continue', effects, findings };
   } catch (error) {
     // Report only the internal stage and error class, never user data or exception text.
     const name = typeof error?.name === 'string' && /^[A-Za-z][A-Za-z0-9]*Error$/.test(error.name)
